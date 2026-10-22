@@ -23,12 +23,64 @@ fresh, empty Unreleased section above it. Keep this guidance comment in the
 Unreleased section; it is not part of any release's notes.
 -->
 
+## [v0.6.0] - 2026-10-22
+
 ### Added
 
-- **Failure-group strikes**: `[failure_groups.<name>].strike = true` makes the
-  group's listed `statuses` count against the serving model's health, so a model
+- **Failure groups** (`[models.<name>].failure_group`, optional
+  `[failure_groups.<name>]`): models that share an upstream fail together. Once one
+  member of a group fails a request (a stall, its attempts used up on environmental
+  failures, or an HTTP status listed in the group's `statuses`), that request skips
+  the group's other members on its fallback path and tries them only as a last
+  resort, so an upstream outage costs one wait instead of one per model. The state
+  lasts for the one request; each model keeps its own health. With `strike = true`
+  the listed `statuses` also count against the serving model's health, so a model
   whose upstream reports an outage as a 4xx turns unhealthy and is skipped until
   its background probe passes, instead of being retried by every request.
+- **First-token deadline** (`[recovery].llm_first_token_timeout_ms`, per model
+  `[models.<name>].llm_first_token_timeout_ms`; unset by default): an interactive
+  attempt that produces nothing for this long after it was admitted is a stall. It
+  counts against its model and the request moves to the next chain member at once,
+  instead of waiting out the whole wall-clock budget.
+- **Repetition guard** (`[models.<name>.repetition_guard]`, off by default): cuts
+  off an attempt whose output collapses into an exact loop (one character, word,
+  sentence or paragraph repeated back to back), which otherwise streams garbage up
+  to `max_tokens`. The attempt is billed with estimated usage, costs the model no
+  health strike and is retried, the head once more and then the next chain member,
+  at most three times per request. Defaults (`min_chars` 4000, `max_period` 1024,
+  `min_repeats` 4) sit far above anything a normal turn emits.
+- **Per-check judge model** (`[checks.<code>].model`, global or per agent): a check's
+  questions are judged by their own decision chain in a parallel call of their own,
+  so a check can be calibrated on, and served by, a different model than the rest
+  of its point. `point_backup = true` also asks them in the point's call and uses
+  those answers only when the check's own chain leaves a question unanswered.
+- **`fallback_chains = "after_preferences"`** on a `[[user_limits]]` rule: every
+  preference's own model is tried, in order, before any of their fallback chains
+  serves. The default `"per_preference"` keeps the previous behaviour, where a
+  preference's chain serves before the next preference is considered. Use it for
+  chains of last-resort models rather than same-tier alternates.
+- **Per-user caps on refusal-rule and routing models**: a `[[user_limits]]` sub-cap
+  may now name a model a session can request outside the rule's `models`: a
+  `[[refusal_fallback]]` entry or a routing task's cascade entry. At the cap the
+  refusal rule moves on to its next entry, and a routed session falls through to the
+  preference list. Before, such a sub-cap was a startup error.
+- **`cache_breakpoints = "explicit"` on Chat Completions models** (`api =
+  "openai-completions"`), for providers whose cache is explicit-only (no marker, no
+  caching), such as Kimi K3 on Amazon Bedrock. Markers go on the same three stable
+  prefix boundaries as on the Responses API, plus the request's last message and the
+  previous request's last message, so each agent-loop request reads what the one
+  before it wrote.
+- **Connection pool for decision calls** (`[decisions].http2`, `keep_alive_ms`,
+  `connection_ttl_ms`; unset by default): decision points send bursts of parallel
+  requests minutes apart, and on a high-latency link each burst paid a fresh TLS
+  handshake per request. Either knob gives decision calls a pool of their own that
+  keeps connections open between bursts; `connection_ttl_ms` (default 30 min) retires
+  a pooled connection so one that died silently cannot linger.
+- **Re-ranker provider options**: `openrouter_routing` on a remote
+  `[retrieval.rerank.providers.<name>]` is sent as the request's `provider` object
+  (for example `{ zdr = true }`), and `max_documents` caps how many ranked candidates
+  a member scores, so a slow member such as a CPU fallback stays within its deadline
+  (the unscored candidates rank after the scored ones).
 - **Per-model image cap**: `[models.<name>] max_images` keeps only the newest N
   images in each request that model serves and replaces older ones with a text
   placeholder, so a session with many images no longer fails on an upstream that
@@ -49,13 +101,19 @@ Unreleased section; it is not part of any release's notes.
   (the trigger, the trigger with its reply target and the conversation window as
   queries; user lanes with display-name history; ~60 candidates), and the new
   **`memory` decision point** judges each surviving passage in its own request, with
-  the conversation, the request and the participants in view: only passages judged
-  relevant are shown, and "none" means no block. It is on by default whenever
+  the conversation, the request and the participants in view. Under
+  `[retrieval.auto].judge_mode = "order"` (the default) the judge orders the block:
+  passages judged relevant come first, the rest follow in re-ranker order up to
+  `max_results`, and only a passage judged neither relevant nor about a participant
+  is left out, so a participant's memories still show when nothing is topically
+  relevant. `"filter"` shows only passages judged relevant, and "none" means no
+  block. It is on by default whenever
   `[decisions]` is on (`[decisions.memory]`, `[retrieval.auto].judge`), starts at
   session launch in parallel with routing, covers every session (proactive,
-  bot-triggered and any session type; a redo replans), and falls back to a stricter
-  hybrid selection (at most 2 items) when the decision chain is down, or for the
-  passages it did not answer in time (never silently dropped). At most
+  bot-triggered and any session type; a redo replans), and falls back to an unjudged
+  selection when the decision chain is down, or for the passages it did not answer
+  in time (never silently dropped; in `"filter"` mode a stricter hybrid selection of
+  at most 2 items). At most
   `[retrieval.auto].max_judged` (default 12) passages are judged per build, and the
   requests queue below routing, records and checks and hold at most
   `[retrieval.auto].judge_slot_share` (default half) of a decision group's slots, so
@@ -74,7 +132,9 @@ Unreleased section; it is not part of any release's notes.
 - **Operator memory filters** (`[retrieval.filters.<key>]`): keep unwanted memories out
   of what the harness pushes into context (auto-retrieval, the recent-diary layer, the
   diary writer's continuity window) and out of `recall_memory` / `search_memory`. Judged
-  (a description judged lazily by the memory decision point and cached), keyword or
+  (a description judged lazily by the memory decision point and cached, or by a chain
+  of its own, `[retrieval.filters].model`, in a parallel call apart from the
+  relevance judgement), keyword or
   pattern filters, optionally scoped to a time range; direct file reads stay unfiltered.
   An audit trail of hidden blocks is kept.
 - **Re-rank stages** (both off by default): a cross-encoder stage
@@ -226,13 +286,17 @@ Unreleased section; it is not part of any release's notes.
   The rule blocks once less than `reserve_usd` is left, so a cap over expensive single
   calls (for example `x_search`) no longer lets the last call overshoot it by a full
   call's cost.
-- Optional native Exa API search, batch page extraction and separately enabled
-  durable delegated research, with cost accounting, runtime fallback and recoverable
-  job results. New web/deep research skills combine web sources with Grok X evidence;
-  generic skill capability requirements prevent unavailable workflows being preloaded.
-  Database schema v28 adds `tool_invocations.metadata_json` and v29 `exa_research_jobs`.
-- Operator console Exa health and saved research-job monitoring without exposing
-  API credentials or full research output.
+- **Native Exa API** (`[exa]`, off by default): `exa_search` (and
+  `exa_search_advanced`) and `exa_fetch` call Exa directly, with batch page
+  extraction, cost accounting and a runtime fallback (`[exa.fallback]`). Durable
+  delegated research (`[exa.research]`, separately enabled) runs `exa_research` as a
+  saved job that survives a restart and can be collected, listed and cancelled
+  (`exa_research_result`, `exa_research_list`, `exa_research_cancel`) without paying
+  twice. New web and deep research skills combine web sources with Grok X evidence,
+  and skills can now declare the capabilities they need, so a workflow whose tools are
+  unavailable is never preloaded. The console shows Exa health and saved research
+  jobs without exposing API credentials or full research output. Database schema v28
+  adds `tool_invocations.metadata_json` and v29 `exa_research_jobs`.
 
 - **`cache_breakpoints = "explicit"` works on Anthropic models** (`api =
   "anthropic-messages"`, off by default). Two more `cache_control` markers go on
@@ -522,14 +586,30 @@ Unreleased section; it is not part of any release's notes.
   250 ms, and with late input on every provider's trigger hold is clamped to at most 500 ms
   at startup (`trigger_hold_clamped`). Text or a picture sent after the trigger is handled
   by late input instead of by delaying every trigger.
-- **Model fallback makes one pass per request.** Within one request a chain's head gets
-  `recovery.llm_primary_attempts_per_request` attempts (default 2), then the request moves
-  down the chain with one attempt per remaining member and no backoff between members, so a
-  longer chain never means a longer outage. An unhealthy agent-loop model is re-tested by a
-  small background probe, sent with the member's own `thinking_level`, instead of with live
-  traffic, and no live request goes to it while another member can serve. A zero-token
-  attempt cut off by `recovery.llm_request_max_wait_ms` now counts as a failure of its
-  model.
+- **Model fallback makes one pass per request, and any failure falls over.** Within one
+  request a chain's head gets `recovery.llm_primary_attempts_per_request` attempts (default
+  2), then the request moves down the chain with one attempt per remaining member and no
+  backoff between members, so a longer chain never means a longer outage. A member failure
+  other than the caller's own abort never ends a request another member can serve: a stall
+  or a 4xx moves the request to the next member at once (a 4xx without a health strike),
+  and a stalled request no longer parks while another member could take it. Each member
+  that takes over gets a fresh wall-clock budget. Per-user selection follows the same
+  rules across the preference list: a failed member falls over to the next preference,
+  with one try for each preference after the first. An unhealthy agent-loop model is
+  re-tested by a small background probe, sent with the member's own `thinking_level`,
+  instead of with live traffic, and no live request goes to it while another member can
+  serve. A zero-token attempt cut off by `recovery.llm_request_max_wait_ms` now counts as a
+  failure of its model.
+- **Built-in refusal and style check wording.** The refusal questions no longer count
+  telling the user no, warning them or advising against something as a refusal, nor
+  banter or a real failure as a capability refusal; the safety and sexual-content
+  reasons now include turning a real request down with a joke. `style_not_x_but_y` asks
+  one question for a contrast used as a reframe or slogan (contrasts that inform, such
+  as corrections, are left alone) at a threshold of 0.55, and `style_essay_formatting` fires at 0.7. Judged texts keep
+  their line breaks, so style questions see the layout. Recalibrate thresholds you
+  tuned against the earlier wording.
+- **The container images pin Node 24.22.1** (agent, console and sandbox) instead of
+  following the floating `node:24` tag.
 - **Faster startup.** The Docker image now compiles the TypeScript to `dist/` at
   build time and runs it with plain `node` (with source maps), instead of
   transpiling the whole codebase through `tsx` on every container start.
@@ -579,6 +659,15 @@ Unreleased section; it is not part of any release's notes.
   connect at startup, or a longer outage, left the account dead. The provider now
   reconnects on its own when the library gives up, with backoff from 15 s doubling
   to at most 5 minutes, logged at warn.
+- **A tool call cut off at `max_tokens` ran with incomplete arguments.** Some Chat
+  Completions servers answer `finish_reason: "tool_calls"` for a call truncated at the
+  output cap, and the salvaged arguments were executed as if complete. Such a turn
+  (output at the request's cap) is now a `length` stop: its calls are not run, and the
+  model is told to re-issue them. Logged `llm_tool_call_truncated`.
+- **Per-user cost estimates priced a refusal-pinned model as a cache miss.** A request
+  sent on a refusal rule's pinned model did not record its cache domain, so every later
+  request on that pin was estimated at the full uncached price, which could deny or
+  downgrade a user with budget left.
 - **Discord: with `trigger_hold_ms` set, held messages were lost.** The hold was kept
   per channel and replaced the held message with any newer trigger, from any sender, so
   the earlier held messages were never stored and their senders never answered. The
