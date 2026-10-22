@@ -35,6 +35,13 @@ Unreleased section; it is not part of any release's notes.
   same text as before. Existing workspaces pick up the new templates through the
   usual reconcile rules (unmodified copies update, edited ones get a drift notice).
 
+### Fixed
+
+- **Danbooru behind a Cloudflare challenge**: when Cloudflare challenges the
+  server's egress address (common on VPN and datacenter exits), the `danbooru` tool
+  now says so, and that retrying will not help, instead of returning an
+  `HTTP 403` error that quoted the challenge page's HTML.
+
 ## [v0.6.0] - 2026-10-22
 
 ### Added

@@ -10,6 +10,7 @@ import {
   type FetchResult,
 } from "../enrichment/fetch-client.js";
 import { guardedFetch } from "./ssrf.js";
+import { cloudflareChallengeMessage, isCloudflareChallenge } from "../net/cloudflare.js";
 import type { Dispatcher } from "undici";
 import {
   conditionImageBufferForInference,
@@ -1181,10 +1182,18 @@ async function buildDanbooruHttpError(response: DanbooruFetchResponse): Promise<
       detail = reason ? ` (${reason})` : "";
     } else {
       const text = (await response.text()).trim();
+      // A Cloudflare challenge page is not a Danbooru error: say so plainly
+      // instead of echoing 200 chars of interstitial HTML.
+      if (isCloudflareChallenge({ status: response.status, header: (n) => response.headers.get(n), bodyText: text })) {
+        return cloudflareChallengeMessage("Danbooru", response.status);
+      }
       detail = text ? ` (${text.slice(0, 200)})` : "";
     }
   } catch {
     detail = "";
+  }
+  if (isCloudflareChallenge({ status: response.status, header: (n) => response.headers.get(n) })) {
+    return cloudflareChallengeMessage("Danbooru", response.status);
   }
   return `Danbooru request failed with HTTP ${response.status}${detail}.`;
 }
@@ -1219,6 +1228,9 @@ export async function buildAssetFetchError(
     }
     if (!detail) {
       const text = body.toString("utf8").trim();
+      if (isCloudflareChallenge({ status: fetched.statusCode, bodyText: text })) {
+        return cloudflareChallengeMessage("Danbooru", fetched.statusCode, label.toLowerCase());
+      }
       if (text) {
         detail = ` (${text.slice(0, 200)})`;
       }

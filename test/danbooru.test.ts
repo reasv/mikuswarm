@@ -673,6 +673,84 @@ test("HTTP error surfaces Danbooru's JSON message, not a bare code", async () =>
   });
 });
 
+const CLOUDFLARE_CHALLENGE_HTML =
+  '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title>' +
+  '<meta http-equiv="Content-Type" content="text/html; charset=UTF-8"></head><body>' +
+  '<script>window._cf_chl_opt={cvId: "3"};</script>' +
+  '<script src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script></body></html>';
+
+for (const variant of ["header", "body"] as const) {
+  test(`a Cloudflare challenge (${variant}) on the JSON API surfaces an actionable block message, not HTML`, async () => {
+    await withWorkspace(async (workspace) => {
+      const server = await startServer((_req, res) => {
+        res.statusCode = 403;
+        res.setHeader("content-type", "text/html; charset=UTF-8");
+        if (variant === "header") res.setHeader("cf-mitigated", "challenge");
+        res.end(variant === "header" ? "<html><body>blocked</body></html>" : CLOUDFLARE_CHALLENGE_HTML);
+      });
+      const { client, cleanup } = makeStubFetchClient({ buffer: Buffer.alloc(0) });
+      try {
+        const tool = createDanbooruTool(
+          buildContext({ workspaceRoot: workspace, serverUrl: server.url, fetchClient: client }),
+        );
+        await assert.rejects(
+          () => tool.execute("t-cf", { action: "search", includeTags: ["solo"] }),
+          (error: Error) => {
+            assert.match(error.message, /HTTP 403: blocked by Cloudflare's bot challenge/);
+            assert.match(error.message, /retrying .* will not help/);
+            assert.doesNotMatch(error.message, /<html|DOCTYPE|_cf_chl_opt/i);
+            return true;
+          },
+        );
+      } finally {
+        await cleanup();
+        await server.close();
+      }
+    });
+  });
+}
+
+test("a Cloudflare challenge on the asset CDN surfaces the block message on download", async () => {
+  await withWorkspace(async (workspace) => {
+    const server = await startServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          id: 101,
+          rating: "g",
+          score: 0,
+          fav_count: 0,
+          file_ext: "jpg",
+          file_url: "http://upstream/full.jpg",
+          large_file_url: "http://upstream/sample.jpg",
+          preview_file_url: "http://upstream/preview.jpg",
+        }),
+      );
+    });
+    const { client, cleanup } = makeStubFetchClient({
+      buffer: Buffer.from(CLOUDFLARE_CHALLENGE_HTML),
+      contentType: "text/html; charset=UTF-8",
+      statusCode: 403,
+    });
+    try {
+      const tool = createDanbooruTool(
+        buildContext({ workspaceRoot: workspace, serverUrl: server.url, fetchClient: client }),
+      );
+      await assert.rejects(
+        () => tool.execute("t-cf-dl", { action: "download", postId: 101 }),
+        (error: Error) => {
+          assert.match(error.message, /Danbooru download fetch failed with HTTP 403: blocked by Cloudflare/);
+          assert.doesNotMatch(error.message, /DOCTYPE/);
+          return true;
+        },
+      );
+    } finally {
+      await cleanup();
+      await server.close();
+    }
+  });
+});
+
 test("extraTerms reject metatags that overlap structured fields", async () => {
   await withWorkspace(async (workspace) => {
     const { client, cleanup } = makeStubFetchClient({ buffer: Buffer.alloc(0) });
