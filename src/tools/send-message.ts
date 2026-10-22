@@ -13,6 +13,7 @@ import { resolveWorkspacePath } from "./workspace.js";
 import { guardedFetch } from "./ssrf.js";
 import { chunkMarkdownText } from "./chunk.js";
 import { MATRIX_TERMINOLOGY } from "./terminology.js";
+import { bareMime, extensionForMime, extensionHint, mimeFromExtensionHint, sniffFile } from "../media/sniff.js";
 
 /** Safe content budget for body + formatted_body within Matrix's 65 536-byte event limit. */
 const MATRIX_MAX_CONTENT_BYTES = 60_000;
@@ -371,15 +372,14 @@ export async function resolveMedia(
     throw new Error(`file exceeds size limit (${stats.size} > ${maxBytes} bytes)`);
   }
 
-  const filename = path.basename(localPath);
-  const mimeType = guessMimeType(filename);
+  const typed = await typeOutboundFile(localPath, path.basename(localPath));
 
   return {
     attachment: {
-      id: `outbound:${Date.now()}:${filename}`,
-      filename,
-      mimeType,
-      mediaType: classifyMediaType(mimeType),
+      id: `outbound:${Date.now()}:${typed.filename}`,
+      filename: typed.filename,
+      mimeType: typed.mimeType,
+      mediaType: classifyMediaType(typed.mimeType),
       sizeBytes: stats.size,
       localPath,
     },
@@ -452,13 +452,13 @@ async function downloadMediaUrl(
       throw err;
     }
 
-    const mimeType = contentType?.split(";")[0]?.trim() ?? guessMimeType(filename);
+    const typed = await typeOutboundFile(tempPath, filename, contentType);
     return {
       attachment: {
-        id: `outbound:${Date.now()}:${filename}`,
-        filename,
-        mimeType,
-        mediaType: classifyMediaType(mimeType),
+        id: `outbound:${Date.now()}:${typed.filename}`,
+        filename: typed.filename,
+        mimeType: typed.mimeType,
+        mediaType: classifyMediaType(typed.mimeType),
         sizeBytes: totalBytes,
         localPath: tempPath,
       },
@@ -467,6 +467,34 @@ async function downloadMediaUrl(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/**
+ * Type an outbound file by its CONTENT: the magic number wins, then a URL's
+ * Content-Type, then the name's extension (the only signal for non-media files
+ * such as PDFs and text). A media file whose name has no extension, or one that
+ * contradicts its bytes (`photo.jpg:orig`, a CDN id), gets the right extension
+ * appended to its display filename, since clients decide inline rendering by
+ * the filename. The file on disk is not renamed.
+ */
+async function typeOutboundFile(
+  filePath: string,
+  filename: string,
+  contentType?: string,
+): Promise<{ filename: string; mimeType: string }> {
+  const sniffed = await sniffFile(filePath);
+  const declared = bareMime(contentType);
+  const mimeType = sniffed?.mimeType ?? (declared && declared !== "application/octet-stream" ? declared : guessMimeType(filename));
+  const ext = extensionForMime(mimeType);
+  const literalExt = /\.([a-z0-9]{2,5})$/i.exec(filename)?.[1];
+  const literalMime = literalExt ? mimeFromExtensionHint(`file.${literalExt}`) : undefined;
+  if (sniffed && ext && literalMime !== mimeType) {
+    const hinted = extensionHint(filename);
+    // Drop a stale media extension (and any `:orig`-style suffix) before appending.
+    const stem = hinted && mimeFromExtensionHint(filename) ? filename.replace(/\.[a-z0-9]{2,5}(?::[a-z0-9_]+)?$/i, "") : filename;
+    return { filename: `${stem || "media"}${ext}`, mimeType };
+  }
+  return { filename, mimeType };
 }
 
 function guessMimeType(filename: string): string {

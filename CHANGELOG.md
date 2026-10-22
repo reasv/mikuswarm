@@ -44,6 +44,36 @@ Unreleased section; it is not part of any release's notes.
   same text as before. Existing workspaces pick up the new templates through the
   usual reconcile rules (unmodified copies update, edited ones get a drift notice).
 
+### Fixed
+
+- **Media is recognized by its content, not its URL or file extension**:
+  `read_image` now takes an image URL directly and reads extensionless CDN links
+  (`…/media/<id>?format=jpg&name=orig`) and files saved from them
+  (`photo.jpg:orig`), which it used to reject as an "unsupported image format".
+  It also re-compresses a large image to fit the model's limit instead of
+  refusing it. `media`, `send_message` attachments, image-generation and
+  `x_search` reference images, and linked media in messages are typed the same
+  way: by the file's bytes, then the server's Content-Type, with the extension
+  only as a last hint. A URL that turns out to be a web page is dropped after its
+  first few KB with an error saying what it is, instead of being downloaded or
+  sent as a broken image.
+- **Link previews on IRC and Discord**: the built-in page previewer (used where
+  the chat platform supplies none) no longer fails on pages larger than 128 KB,
+  which covered most real sites; it reads the page head and falls back to the
+  page `<title>` and description when there are no Open Graph tags. A link that
+  serves an image, video or audio file without looking like one is now
+  downloaded and captioned as linked media.
+- **Trigger media captioned on Discord and IRC**: a trigger message's media (its
+  attachments, images linked in its text, and link-preview media such as an X
+  post's photos) is now captioned and shown to the model as image blocks on every
+  chat platform. Only Matrix triggers got this before; on Discord and IRC the
+  trigger group was never saved, so their media stayed uncaptioned. Expect caption
+  spend on Discord and IRC triggers that carry media.
+- **Danbooru behind a Cloudflare challenge**: when Cloudflare challenges the
+  server's egress address (common on VPN and datacenter exits), the `danbooru` tool
+  now says so, and that retrying will not help, instead of returning an
+  `HTTP 403` error that quoted the challenge page's HTML.
+
 ## [v0.6.0] - 2026-10-22
 
 ### Added

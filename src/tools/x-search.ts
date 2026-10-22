@@ -20,6 +20,7 @@ import {
 import { parseRetryAfterMs, type LlmScheduler } from "../agent/scheduler.js";
 import { escapeXml, escapeAttr } from "../context/xml.js";
 import { formatAgentTimestamp } from "../time/index.js";
+import { sniffImageMime } from "../media/sniff.js";
 import type { ToolUsageRecord } from "./image-gen.js";
 
 /**
@@ -1135,7 +1136,7 @@ async function loadInputImage(context: XSearchToolContext, source: string): Prom
       }
       const bytes = await readFile(fetched.path);
       const ct = fetched.contentType?.split(";")[0]?.trim().toLowerCase();
-      const mime = ct && ct.startsWith("image/") ? ct : detectImageMime(bytes, source);
+      const mime = sniffImageMime(bytes) ?? (ct && ct.startsWith("image/") ? ct : detectImageMime(bytes, source));
       return `data:${mime};base64,${bytes.toString("base64")}`;
     } finally {
       await unlink(fetched.path).catch(() => {});

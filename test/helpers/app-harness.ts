@@ -21,6 +21,7 @@ import type {
   InboundChatEvent,
   OutboundMessage,
   OutboundTarget,
+  ProviderCapabilities,
 } from "../../src/types.js";
 import { FAKE_CAPABILITIES } from "./fake-provider.js";
 import { startFakeLlm, type DecideNoul, type FakeLlm, type FakeLlmReply, type FakeLlmRequest } from "./fake-llm.js";
@@ -140,6 +141,8 @@ export async function startHarness(opts: {
   triggerHoldMs?: number;
   /** A channel client for the room tools (opt-in; reactions are enabled with it). */
   channelClient?: Partial<ChannelClient>;
+  /** Overrides merged over the fake provider's capabilities (e.g. `singleAttachmentPerMessage: false`). */
+  capabilities?: Partial<ProviderCapabilities>;
 }): Promise<AppHarness> {
   const llm = await startFakeLlm(opts.script, opts.decideNoul);
   const root = await mkdtemp(path.join(os.tmpdir(), "miku-app-harness-"));
@@ -162,7 +165,10 @@ export async function startHarness(opts: {
   let sendSeq = 0;
   const provider: IChatProvider = {
     id: "matrix",
-    capabilities: opts.channelClient ? { ...FAKE_CAPABILITIES, reactions: true, reactionKinds: ["unicode"] } : FAKE_CAPABILITIES,
+    capabilities: {
+      ...(opts.channelClient ? { ...FAKE_CAPABILITIES, reactions: true, reactionKinds: ["unicode"] } : FAKE_CAPABILITIES),
+      ...opts.capabilities,
+    },
     async start(h: ChatProviderHost) {
       host = h;
     },

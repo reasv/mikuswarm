@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { pipeline } from "node:stream/promises";
-import { Readable, Transform } from "node:stream";
+import { Readable } from "node:stream";
 import { ProxyAgent, type Dispatcher } from "undici";
 import { guardedFetch } from "../tools/ssrf.js";
 
@@ -122,7 +122,24 @@ export function buildProxyDispatcher(httpProxyUrl: string | undefined): Dispatch
 export interface FetchOptions {
   maxBytes?: number;
   outputPath?: string;
+  /**
+   * Keep the first `maxBytes` bytes and stop reading instead of failing when
+   * the body is larger (`FetchResult.truncated` reports it). For callers that
+   * only need the head of a document, e.g. the og:-tag scraper.
+   */
+  truncate?: boolean;
+  /**
+   * Called once with the first {@link HEAD_INSPECT_BYTES} bytes of a 2xx body
+   * (fewer when the body is shorter) and the response Content-Type, before the
+   * rest is downloaded. Throwing aborts the download and rejects the fetch with
+   * that error (never retried), so a caller can refuse a body by its type after
+   * a few KB instead of after a full download. Not called for non-2xx responses.
+   */
+  inspectHead?: (head: Buffer, contentType: string | undefined) => void;
 }
+
+/** Bytes handed to {@link FetchOptions.inspectHead} (enough for any magic-number sniff). */
+export const HEAD_INSPECT_BYTES = 4096;
 
 /**
  * Streams a caller/external-supplied asset URL to disk under per-request timeout
@@ -219,22 +236,66 @@ export class FetchClient {
         };
       }
 
-      const nodeStream = Readable.fromWeb(response.body as import("node:stream/web").ReadableStream);
+      const body = response.body;
+      const inspect = response.ok ? options?.inspectHead : undefined;
+      const truncate = options?.truncate === true;
+      const contentType = response.headers.get("content-type") ?? undefined;
       let totalBytes = 0;
-      const sizeGuard = new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          totalBytes += chunk.byteLength;
-          if (totalBytes > limit) {
-            controller.abort();
-            callback(new Error(`Response exceeded ${limit} bytes`));
-          } else {
-            callback(null, chunk);
+      let truncated = false;
+      // Pull the body chunk by chunk so the size cap, head inspection and
+      // truncation can all stop the transfer early: returning from (or throwing
+      // out of) the generator cancels the reader, which aborts the download.
+      async function* boundedChunks(): AsyncGenerator<Buffer> {
+        const reader = body.getReader();
+        let finished = false;
+        const pending: Buffer[] = [];
+        let pendingBytes = 0;
+        let inspected = inspect === undefined;
+        const runInspect = (): Buffer[] => {
+          inspected = true;
+          const head = Buffer.concat(pending, pendingBytes);
+          inspect!(head.subarray(0, HEAD_INSPECT_BYTES), contentType);
+          pending.length = 0;
+          pendingBytes = 0;
+          return [head];
+        };
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) {
+              finished = true;
+              break;
+            }
+            if (!value || value.byteLength === 0) continue;
+            let chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            let stop = false;
+            if (totalBytes + chunk.byteLength > limit) {
+              if (!truncate) {
+                controller.abort();
+                throw new Error(`Response exceeded ${limit} bytes`);
+              }
+              chunk = chunk.subarray(0, limit - totalBytes);
+              truncated = true;
+              stop = true;
+            }
+            totalBytes += chunk.byteLength;
+            if (!inspected) {
+              pending.push(chunk);
+              pendingBytes += chunk.byteLength;
+              if (pendingBytes >= HEAD_INSPECT_BYTES || stop) yield* runInspect();
+            } else if (chunk.byteLength > 0) {
+              yield chunk;
+            }
+            if (stop) break;
           }
-        },
-      });
+          if (!inspected) yield* runInspect();
+        } finally {
+          if (!finished) await reader.cancel().catch(() => {});
+        }
+      }
 
       try {
-        await pipeline(nodeStream, sizeGuard, createWriteStream(outputPath));
+        await pipeline(Readable.from(boundedChunks()), createWriteStream(outputPath));
       } catch (error) {
         await unlink(outputPath).catch(() => {});
         throw error;
@@ -243,9 +304,10 @@ export class FetchClient {
       return {
         path: outputPath,
         sizeBytes: totalBytes,
-        contentType: response.headers.get("content-type") ?? undefined,
+        contentType,
         finalUrl: response.url,
         statusCode: response.status,
+        ...(truncated ? { truncated: true } : {}),
       };
     } finally {
       clearTimeout(timeout);
@@ -259,4 +321,6 @@ export interface FetchResult {
   contentType?: string;
   finalUrl: string;
   statusCode: number;
+  /** True when `FetchOptions.truncate` cut the body at `maxBytes`. */
+  truncated?: boolean;
 }

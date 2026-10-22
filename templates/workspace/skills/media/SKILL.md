@@ -23,7 +23,7 @@ Sends a file to a multimodal model and returns a textual description.
 - `start_time`: seconds offset into a video/audio file (skip into a long file).
 
 Use for videos and audio, older images referenced in chat history, batches, or
-downloading a URL into the workspace as a side effect of analyzing it.
+media behind a URL (it is fetched for the analysis, not saved to the workspace).
 
 ## `read_image` — see it yourself
 
@@ -31,11 +31,14 @@ Attaches an image file directly to your context (when your model has vision)
 instead of returning a caption. Use when the caption is ambiguous or the
 question hinges on visual detail.
 
-- `path`: workspace-relative only. To view an image from a URL, download it
-  first (e.g. via `media`), then `read_image` the saved file.
-- Common raster formats plus `.svg` (rasterized to PNG). Oversized files are
-  rejected per the model's image-size limit; SVGs are downscaled to fit when
-  possible.
+- `path`: a workspace path or an http(s) image URL; pass the URL directly,
+  no download step needed.
+- The format is read from the content, so CDN links and files without an
+  extension (or with one like `.jpg:orig`) work. PNG, JPEG, GIF, WebP, BMP,
+  TIFF, AVIF and SVG (rasterized to PNG). Large images are downscaled and
+  re-compressed to fit the model's image-size limit.
+- A URL that turns out to be a web page, or a video/audio file, is refused
+  with an error saying what it is.
 - Don't `read_image` images already attached to the current trigger.
 
 ## `youtube_fetch`

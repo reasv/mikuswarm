@@ -154,6 +154,7 @@ import {
   createReactTool,
   createBashTool,
   createReadImageTool,
+  READ_IMAGE_MAX_SOURCE_BYTES,
   createSearchMemoryTool,
   createRecallMemoryTool,
   createSearchFilesTool,
@@ -3920,16 +3921,35 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
   }
 
   async function resolveTriggerGroup(inbound: InboundChatEvent): Promise<void> {
-    // Attachment-event grouping is only meaningful on providers that enforce one
-    // attachment per message (e.g. Matrix). Providers that allow multiple attachments
-    // in a single send (e.g. Discord) don't need it — the user includes all
-    // attachments in one message, so there's nothing to group across messages.
-    if (!providers.get(inbound.event.provider)?.capabilities.singleAttachmentPerMessage) return;
-
     const triggerEventId = inbound.event.id;
     const groupIds = new Set(inbound.trigger?.groupedEventIds ?? []);
     groupIds.add(triggerEventId);
 
+    // The group is ALWAYS persisted, on every provider: `trigger_group_id` is what
+    // makes the trigger's media caption-eligible (`claimPendingCaptions`), feeds the
+    // image-block cascade (`getMediaAssetsForTriggerGroup`) and YouTube enrichment
+    // eligibility. Only the backward attachment lookback below is provider-gated:
+    // it exists for providers that enforce one attachment per message (Matrix),
+    // where a user sends images and then a separate mention. Providers that carry
+    // several attachments per message (Discord) or none at all (IRC) skip it; their
+    // trigger hold still contributes the messages that arrived during the hold.
+    if (providers.get(inbound.event.provider)?.capabilities.singleAttachmentPerMessage) {
+      collectAttachmentLookback(inbound, groupIds);
+    }
+
+    const allIds = [...groupIds];
+    inbound.trigger = { ...inbound.trigger!, groupedEventIds: allIds };
+    inbound.event.trigger = inbound.trigger;
+    await timeline.setTriggerGroup(triggerEventId, allIds);
+  }
+
+  /**
+   * Pull the sender's preceding attachment message (and everything they sent
+   * after it, up to the trigger) into the trigger group, within
+   * `matrix.trigger_group_lookback_ms`.
+   */
+  function collectAttachmentLookback(inbound: InboundChatEvent, groupIds: Set<string>): void {
+    const triggerEventId = inbound.event.id;
     const lookbackMs = config.matrix.trigger_group_lookback_ms ?? 20_000;
     // A deleted message never joins a request (users no longer see it).
     const lookback = timeline.query({
@@ -3958,11 +3978,6 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
         groupIds.add(event.id);
       }
     }
-
-    const allIds = [...groupIds];
-    inbound.trigger = { ...inbound.trigger!, groupedEventIds: allIds };
-    inbound.event.trigger = inbound.trigger;
-    await timeline.setTriggerGroup(triggerEventId, allIds);
   }
 
   async function awaitTriggerReadiness(inbound: InboundChatEvent): Promise<void> {
@@ -7176,7 +7191,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             }
           : undefined,
       }),
-      ...(replyModelSeesImages ? [createReadImageTool({ workspaceRoot: sessionWsRoot, maxImageBytes: resolveReadImageMaxBytes(config, replyModelConfig.image_input_bytes), inferenceImageOptions })] : []),
+      ...(replyModelSeesImages ? [createReadImageTool({ workspaceRoot: sessionWsRoot, maxImageBytes: resolveReadImageMaxBytes(config, replyModelConfig.image_input_bytes), inferenceImageOptions, fetchClient, maxSourceBytes: Math.min(downloadSizeLimit, READ_IMAGE_MAX_SOURCE_BYTES) })] : []),
       createSearchMemoryTool({ workspaceRoot: sessionWsRoot, ...memoryToolHooks }),
       ...(retrieval
         ? [

@@ -20,6 +20,7 @@ import {
   type ModelChainEntry,
   type FetchChainMember,
 } from "../agent/model-fallback.js";
+import { sniffImageMime } from "../media/sniff.js";
 import { computeUsageCost, type CostRates, type RawTokenUsage } from "../agent/usage.js";
 
 // ---------------------------------------------------------------------------
@@ -738,13 +739,14 @@ async function loadReferenceImages(
       } finally {
         await fs.unlink(fetched.path).catch(() => {});
       }
+      // Bytes first: the URL's extension (often absent on CDN links) is a last resort.
       const mime =
-        imageMimeFromContentType(fetched.contentType) ?? imageMimeFromExtension(ref) ?? "image/png";
+        sniffImageMime(buffer) ?? imageMimeFromContentType(fetched.contentType) ?? imageMimeFromExtension(ref) ?? "image/png";
       out.push(await boundReferenceImage(buffer, mime, context));
     } else {
       const abs = resolveWorkspacePath(context.workspaceRoot, ref);
       const buffer = await fs.readFile(abs);
-      const mime = imageMimeFromExtension(ref) ?? "image/png";
+      const mime = sniffImageMime(buffer) ?? imageMimeFromExtension(ref) ?? "image/png";
       out.push(await boundReferenceImage(buffer, mime, context));
     }
   }
