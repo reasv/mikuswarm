@@ -1862,7 +1862,36 @@ const IrcSchema = StrictObject({
   enabled: Type.Boolean(),
   /** Trigger debounce window in ms (same semantics as matrix.trigger_hold_ms). */
   trigger_hold_ms: Type.Optional(Type.Number({ minimum: 0 })),
+  /**
+   * Name of a `[media_hosts.*]` block. When set, `send_message` media is
+   * published there and sent as links (ARCHITECTURE.md §6d "Hosted
+   * attachments"); unset, IRC sends no attachments. Unknown name = startup error.
+   */
+  media_host: Type.Optional(Type.String({ minLength: 1 })),
   accounts: Type.Optional(Type.Record(Type.String(), IrcAccountSchema)),
+});
+
+/**
+ * One `[media_hosts.<name>]` block: a place outbound attachments are published
+ * to as public URLs, for providers with no native upload (ARCHITECTURE.md §6d
+ * "Hosted attachments"). `directory` writes into `path`, which the operator
+ * serves at `base_url` with a static web server.
+ */
+const MediaHostSchema = StrictObject({
+  kind: Type.Literal("directory"),
+  /** Directory the files are written to (created when missing). */
+  path: Type.String({ minLength: 1 }),
+  /** Public URL prefix that serves `path`: absolute http(s), no query or fragment. */
+  base_url: Type.String({ minLength: 1 }),
+  /** Largest file accepted, in bytes. Default 25 MiB. */
+  max_bytes: Type.Optional(Type.Integer({ minimum: 1 })),
+  /** Media kinds accepted. Default image, video, audio ("file" is opt-in). */
+  types: Type.Optional(
+    Type.Array(
+      Type.Union([Type.Literal("image"), Type.Literal("video"), Type.Literal("audio"), Type.Literal("file")]),
+      { minItems: 1 },
+    ),
+  ),
 });
 
 // Content-addressed attachment store (spec MULTI-AGENT-SUPPORT §11.5 / §13 Phase 5d).
@@ -2890,6 +2919,8 @@ export const AppConfigSchema = StrictObject({
   discord: Type.Optional(DiscordSchema),
   /** IRC provider config (spec IRC-SUPPORT-DESIGN §8). Default-off. */
   irc: Type.Optional(IrcSchema),
+  /** Named media hosts for providers without native upload. Default: none. */
+  media_hosts: Type.Optional(Type.Record(Type.String({ minLength: 1 }), MediaHostSchema)),
   timeline: Type.Optional(TimelineSchema),
   mcp: Type.Optional(McpSchema),
   enrichment: Type.Optional(EnrichmentSchema),
@@ -3057,6 +3088,7 @@ export type AgentToolsConfig = Static<typeof AgentToolsSchema>;
 export type IrcAccountConfig = Static<typeof IrcAccountSchema>;
 /** Top-level IRC provider config (spec IRC-SUPPORT-DESIGN §8). */
 export type IrcConfig = Static<typeof IrcSchema>;
+export type MediaHostConfig = Static<typeof MediaHostSchema>;
 /** Channel visibility config (ARCHITECTURE.md §9h). */
 export type VisibilityConfig = Static<typeof VisibilitySchema>;
 /** Cross-channel messaging config (spec CROSS-CHANNEL-MESSAGING §10). */

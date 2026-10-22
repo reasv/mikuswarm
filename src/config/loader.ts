@@ -217,6 +217,38 @@ export async function loadConfig(configDir: string, options: ConfigLoadOptions =
   return config;
 }
 
+/**
+ * `[media_hosts.*]` checks (ARCHITECTURE.md §6d "Hosted attachments"): each
+ * `base_url` is an absolute http(s) URL without query or fragment (a trailing
+ * slash is normalised away in place), and `[irc].media_host` names a defined host.
+ */
+function validateMediaHosts(config: AppConfig): void {
+  const hosts = config.media_hosts ?? {};
+  for (const [name, host] of Object.entries(hosts)) {
+    let url: URL;
+    try {
+      url = new URL(host.base_url);
+    } catch {
+      throw new Error(`Invalid config: [media_hosts.${name}].base_url "${host.base_url}" is not an absolute URL.`);
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new Error(`Invalid config: [media_hosts.${name}].base_url must be http(s) (got "${host.base_url}").`);
+    }
+    if (url.search || url.hash || host.base_url.includes("?") || host.base_url.includes("#")) {
+      throw new Error(`Invalid config: [media_hosts.${name}].base_url must not have a query or fragment (got "${host.base_url}").`);
+    }
+    host.base_url = host.base_url.replace(/\/+$/, "");
+  }
+  const ref = config.irc?.media_host;
+  if (ref !== undefined && !Object.hasOwn(hosts, ref)) {
+    const known = Object.keys(hosts);
+    throw new Error(
+      `Invalid config: [irc].media_host = "${ref}" names no [media_hosts.*] block` +
+        (known.length > 0 ? `; defined: ${known.join(", ")}.` : "; none are defined."),
+    );
+  }
+}
+
 /** The reserved `model_prompts` value meaning "no model prompt" (ARCHITECTURE.md §8 "Model prompts"). */
 export const MODEL_PROMPT_NONE = "none";
 
@@ -307,6 +339,7 @@ function validatePrefillSettings(config: AppConfig): void {
  */
 function validateConfig(config: AppConfig): void {
   resolveExaConfig(config.exa);
+  validateMediaHosts(config);
   // Observability console auth (issue #5). The schema's `minLength: 1` already
   // rejects an empty `auth_token`, but a whitespace-only value (e.g.
   // `${MIKUSWARM_CONSOLE_TOKEN}` expanding to " ") would slip through and silently

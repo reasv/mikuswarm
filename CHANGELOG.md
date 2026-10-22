@@ -25,6 +25,15 @@ Unreleased section; it is not part of any release's notes.
 
 ### Added
 
+- **Hosted attachments on IRC**: a new `[media_hosts.<name>]` block (`kind =
+  "directory"`: files are written under unguessable names into a directory you
+  serve at `base_url`) and `[irc].media_host = "<name>"` let an IRC agent send
+  `send_message` media; each file is published and posted as a link on its own
+  line. Off by default. Without a host, IRC sends no longer accept media: the
+  `media` parameter is gone and a media send fails with an actionable error
+  instead of silently dropping the file. IRC self-echoes are now stored as
+  assistant messages and merge with the send, so the bot's own IRC messages are
+  no longer stored twice.
 - **Platform-conditional workspace instructions**: workspace prompt files can mark
   passages with `<!-- if KEY -->` … `<!-- else -->` … `<!-- end -->` (keys such as
   `reactions`, `customEmoji`, `attachments`, `voiceMessages`, `html`, `history`),

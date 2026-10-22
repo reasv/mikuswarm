@@ -45,6 +45,7 @@ import type {
   SenderInfo,
 } from "../types.js";
 import type { IrcAccountConfig, IrcConfig } from "../config/schema.js";
+import type { MediaHost } from "../media-hosts/index.js";
 import type { UserIdentityUpsertInput } from "../storage/database.js";
 import {
   casefold,
@@ -300,6 +301,19 @@ export function buildNickCandidates(
 
 // ── IrcProvider ────────────────────────────────────────────────────────────────
 
+/** Attachments per message when a media host is configured (each becomes a link line). */
+export const IRC_HOSTED_MAX_ATTACHMENTS = 4;
+
+export const IRC_NO_UPLOAD_ERROR = "IRC cannot upload files: resend without media, or put a link in the text";
+
+export interface IrcProviderOptions {
+  /**
+   * The `[irc].media_host` host. When set, outbound attachments are published
+   * there and sent as URL lines; when absent, IRC advertises no attachments.
+   */
+  mediaHost?: MediaHost;
+}
+
 export class IrcProvider implements IChatProvider {
   readonly id = "irc";
 
@@ -332,11 +346,20 @@ export class IrcProvider implements IChatProvider {
   private readonly pendingTriggers = new Map<string, PendingTrigger>();
 
   private host?: ChatProviderHost;
+  private readonly mediaHost?: MediaHost;
   private stopped = false;
 
-  constructor(config: IrcConfig, callbacks?: IrcProviderCallbacks) {
+  constructor(config: IrcConfig, callbacks?: IrcProviderCallbacks, options: IrcProviderOptions = {}) {
     this.config = config;
     this.callbacks = callbacks;
+    this.mediaHost = options.mediaHost;
+    if (this.mediaHost) {
+      this.capabilities = {
+        ...this.capabilities,
+        mediaUpload: true,
+        maxAttachmentsPerMessage: IRC_HOSTED_MAX_ATTACHMENTS,
+      };
+    }
   }
 
   // ── IChatProvider.start ───────────────────────────────────────────────────
@@ -406,6 +429,34 @@ export class IrcProvider implements IChatProvider {
       throw new Error(`IrcProvider.send: account "${parsed.accountId}" failed floor cap validation`);
     }
 
+    // Attachments (ARCHITECTURE.md §6d "Hosted attachments"): IRC has no upload,
+    // so each file is published to the media host and sent as a link line. Every
+    // upload finishes before anything is sent; one failure sends nothing.
+    let body = message.body;
+    const attachments = message.attachments ?? [];
+    if (attachments.length > 0) {
+      if (!this.mediaHost) throw new Error(IRC_NO_UPLOAD_ERROR);
+      const urls: string[] = [];
+      for (const attachment of attachments) {
+        const label = attachment.filename ?? "attachment";
+        try {
+          if (!attachment.localPath) throw new Error("the file was not resolved to a local copy");
+          const hosted = await this.mediaHost.upload({
+            localPath: attachment.localPath,
+            filename: attachment.filename,
+            mimeType: attachment.mimeType ?? "application/octet-stream",
+            mediaType: attachment.mediaType,
+            sizeBytes: attachment.sizeBytes,
+          });
+          urls.push(hosted.url);
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new Error(`could not host ${label}: ${reason}; resend without media or try again`);
+        }
+      }
+      body = body.trim() ? `${body}\n${urls.join("\n")}` : urls.join("\n");
+    }
+
     // Determine IRC target string: channel name, or for DMs the bare nick /
     // account — the channelId of a DM key is the network-scoped identity
     // (`<network>/<identity>`, spec §4) and the wire target must be bare.
@@ -417,7 +468,7 @@ export class IrcProvider implements IChatProvider {
       : STATIC_MAX_CHARS;
 
     // Chunk the body.
-    const chunks = chunkIrcMessage(message.body, byteBudget);
+    const chunks = chunkIrcMessage(body, byteBudget);
     if (chunks.length === 0) {
       // Empty body — return a receipt with a synthetic id.
       const id = syntheticMsgId(parsed.accountId, Date.now(), rt.nick);

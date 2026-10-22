@@ -1,9 +1,36 @@
 # Media Hosting for Providers Without Native Upload
 
-**Status**: PROPOSED. Target ARCHITECTURE.md homes once implemented: §6d (IRC
-provider send path), a new "Media hosts" subsection next to the `[media]`
-config reference, §10 (`send_message`), and the enrichment section that covers
-assistant echo enrichment.
+**Status**: PARTIALLY IMPLEMENTED. The built part is documented in
+ARCHITECTURE.md §6d "Hosted attachments" (and the `send_message` schema notes);
+this spec stays the design for the rest.
+
+Built (minimal first version):
+
+- §8.2 role fix only: IRC self-echoes are `role: "assistant"` and merge into the
+  send row through `ingestOwnEcho`.
+- §8.1: `media` is omitted from `send_message` when `maxAttachmentsPerMessage`
+  is 0; IRC `send()` throws instead of dropping attachments.
+- §3.1/§3.2 `MediaHost` interface and the `directory` backend (random names,
+  atomic write, 0644, `max_bytes`, `types`, startup probe), without retention.
+- §4 `[media_hosts.<name>]` and `[irc].media_host` config and validation.
+- §4.3 capabilities and §5.2 hosted IRC send (upload all, then body plus URL
+  lines; nothing sent on any failure).
+
+Still open:
+
+- §8.2 DM self-echo key built from the peer, and the migration cleaning up
+  existing duplicate self "user" rows.
+- §5.3 metadata stripping (`strip_metadata`).
+- §3.2 retention (`retention_days`) and its sweep.
+- §5.4 hosted attachments recorded on the send row, and the enrichment skip of
+  the event's own hosted URLs.
+- §5.2 receipt carrying the hosted attachment list.
+- §3.3 other backends.
+
+Original target ARCHITECTURE.md homes: §6d (IRC provider send path), a new
+"Media hosts" subsection next to the `[media]` config reference, §10
+(`send_message`), and the enrichment section that covers assistant echo
+enrichment.
 
 **Guiding constraint**: a generic, default-off upstream feature. A deployment
 without a `[media_hosts]` block behaves exactly as today, except for the two

@@ -6,6 +6,7 @@ import test from "node:test";
 import { LATEST_SCHEMA_VERSION, Storage } from "../src/storage/index.js";
 import { AssistantEchoResolver, TimelineStore } from "../src/timeline/index.js";
 import type { CanonicalChatEvent } from "../src/types.js";
+import { normalizeIrcMessage } from "../src/irc/normalizer.js";
 
 // Assistant-echo duplicate prevention (ARCHITECTURE.md "Assistant echo
 // enrichment"). A bot-sent message has two persistence paths racing: the
@@ -309,4 +310,51 @@ test("v1→v2 migration is a no-op on a database with no duplicates", async () =
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// ── IRC self-echo (spec MEDIA-HOSTING §8.2) ──
+// IRC's send() awaits the server echo, so the echo always lands before the
+// send_message tool's own write. The echo must be an assistant event so it takes
+// the ingestOwnEcho path, and the send then merges into that row.
+
+test("IRC self-echo merges with the send row: one row per message", async () => {
+  await withStorage(async (storage, timeline) => {
+    const inbound = normalizeIrcMessage(
+      {
+        nick: "bot",
+        ident: "bot",
+        hostname: "example.net",
+        target: "#general",
+        message: "hello irc",
+        tags: { msgid: "irc-msg-1" },
+        time: 1_000,
+        isAction: false,
+        isNotice: false,
+      },
+      { accountId: "acc", selfNick: "bot", casemapping: "rfc1459", networkId: "irc.example.net" },
+    );
+    assert.equal(inbound.event.role, "assistant");
+    assert.equal(inbound.event.sender.isSelf, true);
+
+    // app.ts handleInbound: role === "assistant" && sender.isSelf → ingestOwnEcho.
+    await new AssistantEchoResolver(timeline).ingestOwnEcho(inbound.event);
+    await timeline.ingestAssistantSend({
+      id: "assistant:sess-1:irc-msg-1:0",
+      externalId: "irc-msg-1",
+      timelineKey: inbound.event.timelineKey,
+      provider: "irc",
+      agentSessionId: "sess-1",
+      role: "assistant",
+      sender: { id: "irc.example.net/bot", username: "bot", isSelf: true },
+      body: "hello irc",
+      timestamp: 1_100,
+      receivedAt: 1_200,
+    });
+
+    assert.equal(rowCount(storage, "irc-msg-1"), 1, "echo and send must be one row");
+    const role = storage.read((db) =>
+      (db.prepare(`select role from timeline_events where external_id = ?`).get("irc-msg-1") as { role: string }).role,
+    );
+    assert.equal(role, "assistant");
+  });
 });

@@ -138,9 +138,13 @@ export function createSendMessageTool(context: SendMessageToolContext): AgentToo
   // For providers that allow multiple attachments per message (e.g. Discord),
   // expose the array form. Single-attachment providers (e.g. Matrix) keep a plain
   // string — same schema shape as before, so the Matrix tool schema is unchanged.
+  // A provider that can't send attachments (maxAttachmentsPerMessage = 0, e.g.
+  // IRC without a media host) gets no `media` parameter at all.
   const maxAttachments = caps?.maxAttachmentsPerMessage ?? 1;
   const mediaParam =
-    maxAttachments > 1
+    maxAttachments === 0
+      ? undefined
+      : maxAttachments > 1
       ? Type.Optional(
           Type.Union(
             [
@@ -169,7 +173,7 @@ export function createSendMessageTool(context: SendMessageToolContext): AgentToo
         : {}),
       is_reply: Type.Boolean({ description: "Whether this message is an explicit reply to another message. Set to false for standalone messages." }),
       reply_to_id: Type.Optional(Type.String({ description: `${t.messageIdFmt} to reply to. Required when is_reply is true.` })),
-      media: mediaParam,
+      ...(mediaParam ? { media: mediaParam } : {}),
       ...(caps?.voiceMessages
         ? { as_voice: Type.Optional(Type.Boolean({ description: "When true, sends the media attachment as a voice message (audio only). Requires media to be set to an audio file." })) }
         : {}),

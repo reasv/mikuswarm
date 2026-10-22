@@ -582,7 +582,10 @@ export function normalizeIrcMessage(
     externalId,
     timelineKey,
     provider: "irc",
-    role: "user",
+    // The echo of the bot's own message is an assistant event (as on Matrix and
+    // Discord), so app.ts merges it into the send row via ingestOwnEcho instead
+    // of storing a second "user" copy with the same external id.
+    role: isSelf ? "assistant" : "user",
     sender,
     body,
     timestamp: serverTime,

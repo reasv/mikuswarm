@@ -511,6 +511,7 @@ test("normalizeIrcMessage: basic privmsg from another user in a channel", () => 
   assert.equal(inbound.event.body, "Hello everyone!");
   assert.equal(inbound.event.sender.id, "test.net/alice");
   assert.equal(inbound.event.sender.isSelf, false);
+  assert.equal(inbound.event.role, "user");
   assert.equal(inbound.event.externalId, "server-id-123");
   assert.ok(inbound.event.trigger === undefined, "No mention → no trigger");
 });
@@ -680,6 +681,8 @@ test("normalizeIrcMessage: self-echo has isSelf: true on sender", () => {
   };
   const inbound = normalizeIrcMessage(msg, ctx);
   assert.equal(inbound.event.sender.isSelf, true);
+  // An assistant role routes the echo to app.ts's ingestOwnEcho merge branch.
+  assert.equal(inbound.event.role, "assistant", "self-echo must be an assistant event");
 });
 
 test("normalizeIrcMessage: uses synthetic id when no msgid tag present", () => {

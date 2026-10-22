@@ -20,6 +20,7 @@ import { createLogger, createObservabilityServer, PipelineActivityBus, SessionLi
 import { MatrixProvider, RoomLabelCache, makeBackfillReadClient } from "./matrix/index.js";
 import { DiscordProvider } from "./discord/index.js";
 import { IrcProvider, type IrcProviderCallbacks } from "./irc/index.js";
+import { createMediaHosts } from "./media-hosts/index.js";
 import { ingestGenericReactionEvent } from "./timeline/index.js";
 import type { MatrixNativeClient, MatrixNativeEvent } from "./matrix/index.js";
 import { Storage, MemoryFileWriter, type AgentSessionRow } from "./storage/index.js";
@@ -1954,7 +1955,12 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
           await storage.setChannelMetadata(timelineKey, meta);
         },
       };
-      const ircProvider = new IrcProvider(config.irc, ircCallbacks);
+      // [irc].media_host (validated at config load) → hosted attachments (§6d).
+      // Building the hosts probes each directory; an unwritable one is fatal.
+      const mediaHost = config.irc.media_host
+        ? createMediaHosts(config.media_hosts).get(config.irc.media_host)
+        : undefined;
+      const ircProvider = new IrcProvider(config.irc, ircCallbacks, { mediaHost });
       map.set("irc", ircProvider);
     }
 

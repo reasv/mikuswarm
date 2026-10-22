@@ -693,7 +693,7 @@ Optional return payloads: `react` returns the resolved display string the platfo
 `send_message` parameter schema adapts to `ProviderCapabilities`:
 - `html` parameter: present iff `capabilities.formatting === "html"` (Matrix: always included)
 - `as_voice` parameter: present iff `capabilities.voiceMessages` (Matrix: always included)
-- `media` parameter: plain string for single-attachment providers (`maxAttachmentsPerMessage === 1`); `string | string[]` union with `maxItems` for multi-attachment providers
+- `media` parameter: absent when `maxAttachmentsPerMessage === 0` (IRC without a media host, §6d "Hosted attachments"); plain string for single-attachment providers (`maxAttachmentsPerMessage === 1`); `string | string[]` union with `maxItems` for multi-attachment providers
 - Chunking limit: `capabilities.maxMessageChars` (Matrix: 4000, same as the previous hardcode)
 - HTML send byte cap: `capabilities.maxContentBytes` (Matrix: 60 000; absent on providers with no per-event byte limit, falls back to 60 000)
 
@@ -1298,7 +1298,7 @@ Per-message identity is resolved deterministically in three rungs, then **networ
 | Capability | Value |
 |---|---|
 | `maxMessageChars` | 400 (static conservative budget; actual per-send budget is computed from the bot's real hostmask — see "Send") |
-| `maxAttachmentsPerMessage` | 0 |
+| `maxAttachmentsPerMessage` | 0; 4 with a media host (see "Hosted attachments") |
 | `formatting` | `"plain"` |
 | `typing` | `true` (via `TAGMSG +typing=active/done`) |
 | `reactions` | `false` |
@@ -1315,7 +1315,7 @@ Per-message identity is resolved deterministically in three rungs, then **networ
 | `linkPreviews` | `"none"` |
 | `singleAttachmentPerMessage` | `false` |
 | `membershipRoster` | `true` (backed by `RosterTracker`) |
-| `mediaUpload` | `false` |
+| `mediaUpload` | `false`; `true` with a media host |
 
 IRC has no attachment or media capability, but `enrichment()` still returns a
 capabilities object (attachment download rejects, reply-context summary is
@@ -1354,7 +1354,29 @@ Two merge strategies depending on available caps:
 - **`labeled-response` + `batch` present**: each chunk is sent with a `label` tag (`nanoid(12)`); the server echoes the PRIVMSG inside a `BATCH` tagged with that label. The provider looks up the label in `pendingByLabel` to resolve the corresponding echo promise.
 - **`labeled-response` absent**: FIFO queue per target (`echoQueues`). IRC guarantees ordered per-target delivery, so the first pending entry for a (target, body) pair is the matching echo. After 5 s (`ECHO_TIMEOUT_MS`) without an echo, the pending promise resolves with the synthetic id and the entry is cleaned up.
 
-The echo event is always delivered to `host.onEvent` with `isSelf: true` for timeline storage, regardless of how the external id was resolved.
+The echo event is always delivered to `host.onEvent` with `isSelf: true` and `role: "assistant"` (as on Matrix and Discord), regardless of how the external id was resolved. `handleInbound` therefore routes it to `ingestOwnEcho`: because `send()` awaits the echo, the echo row is written first and `send_message`'s `ingestAssistantSend` then merges into it by `(provider, external_id)`, so each sent line is stored once. Lines after the first of a multi-line send carry their own external ids and are stored as separate assistant rows, matching what the channel saw. (Before this, the echo was normalized as `role: "user"` and stored as a second row with the same external id. Those older duplicates are not cleaned up, and a DM self-echo's key is still built from the bot's own id.)
+
+### Hosted attachments
+
+IRC has no file upload. With `[irc].media_host` naming a `[media_hosts.*]` block, the provider is constructed with that `MediaHost` (`src/media-hosts/`), advertises `maxAttachmentsPerMessage = 4` and `mediaUpload = true`, and `send()` publishes each attachment and sends it as a link:
+
+1. No attachments (absent or empty list): unchanged.
+2. Attachments and **no host**: throws `IRC cannot upload files: resend without media, or put a link in the text`; nothing is sent. (Without a host `send_message` has no `media` parameter, so this is reached only by cross-channel tools, which build their schema from the origin provider.)
+3. Attachments and a host: after the registration checks, **every** attachment is uploaded before anything is sent (`send_message` unlinks its temp files after `send()` returns, so hosting finishes inside `send()`). If one fails, nothing is sent and `send()` throws `could not host <filename>: <reason>; resend without media or try again`, which the agent sees as a tool error. Files already written for that message stay in the directory.
+4. Compose: the body, then each URL on its own line; a media-only send is just the URL lines. Chunking splits on newlines first, so every URL is its own PRIVMSG and is never cut by byte chunking. The receipt is unchanged.
+
+The send-side timeline row carries no attachment metadata; the URL lines arrive as ordinary assistant echo rows and go through enrichment like any other link.
+
+**`MediaHost`** (`src/media-hosts/index.ts`): `{ name, maxBytes, types, accepts(mimeType, mediaType), upload(file) → { url, bytes, mimeType } }`. `createMediaHosts(config.media_hosts)` builds and probes the instances at startup. One backend, `directory` (`DirectoryMediaHost`):
+
+- **Name**: 22 random base62 characters (rejection-sampled from `randomBytes`, ~131 bits) plus an extension from the MIME type (`png`, `jpg`, `gif`, `webp`, `avif`, `mp4`, `webm`, `mov`, `mp3`, `ogg`, `opus`, `m4a`, `wav`, …), else a 1–8 character alphanumeric extension of the original filename, else `bin`. The original filename and source URL never appear in the public URL.
+- **Write**: copy to `.tmp-<hex>` in the same directory, `chmod 0644`, `fsync`, then `rename` into place, so the web server never serves a partial file. The URL is `base_url + "/" + name`.
+- **Limits**: a file over `max_bytes` (measured with `stat`) or of a kind not in `types` is rejected with an error naming the limit or the accepted kinds. SVG is always refused (it can carry script).
+- **Startup**: the directory is created when missing (mode 0755) and probed by writing and deleting a file; failure is a fatal startup error naming `[media_hosts.<name>]`. Whether `base_url` really serves the directory is operator wiring.
+
+Not built yet (spec/MEDIA-HOSTING.md): metadata stripping, retention, other backends, hosted attachments recorded on the send row, and skipping the bot's own hosted URLs in enrichment.
+
+**Serving the directory** (operator wiring): any static server. Recommended: files only, no directory listing; only the media extensions above, everything else 404; `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; img-src 'self'; media-src 'self'`; long cache lifetimes are safe because names are never reused.
 
 ### RosterTracker and AccountTracker
 
@@ -1385,6 +1407,7 @@ Two callbacks injected at construction, following the same pattern as `DiscordPr
 [irc]
 enabled         = true
 trigger_hold_ms = 0                        # optional; debounce ms (same semantics as matrix.trigger_hold_ms)
+media_host      = "main"                   # optional; a [media_hosts.*] name; attachments go out as links (see "Hosted attachments"); unknown name = startup error
 
 [irc.accounts.<key>]
 host            = "irc.example.org"        # required; server hostname or IP
@@ -1403,6 +1426,15 @@ agent           = "alice"                 # optional; which [agents.*] block thi
 ```
 
 The account key (the `<key>` in `[irc.accounts.<key>]`) must not contain `:` (breaks `parseTimelineKey`) and must not contain path-unsafe characters in agents mode.
+
+```
+[media_hosts.<name>]
+kind      = "directory"                   # required; the only backend
+path      = "./var/media-host"            # required; directory files are written to (created when missing)
+base_url  = "https://media.example.org"   # required; absolute http(s), no query or fragment; a trailing slash is dropped
+max_bytes = 26214400                      # optional; default 25 MiB
+types     = ["image", "video", "audio"]   # optional; default these three; "file" is opt-in
+```
 
 ### Terminology map
 

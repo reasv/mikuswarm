@@ -80,6 +80,7 @@ src/
   agent/            Session factory, runner, manager; LLM request scheduler + retry/resume recovery (ARCHITECTURE.md §8/§8a); send-contract derivation, fork core and redo loop (§8j)
   context/          Context builder, renderer, compaction
   matrix/           Matrix provider, inbound normalization, native client
+  media-hosts/      Media hosts: publish outbound attachments as public URLs for providers without native upload (IRC); `directory` backend (see ARCHITECTURE.md §6d "Hosted attachments")
   tools/            Agent tool implementations (53 tools: the 50 default-session tools of §10, the background-session summary_tool and diary_tool, and the harness-only session_record_tool used only by the end-of-session record turn, §8i)
   sandbox/          Docker sandbox: ExecBackend + SandboxManager (bash & search_files run in-container; see ARCHITECTURE.md §11a)
   browser/          Browser-use control layer: Manager REST client + BrowserSession (connectOverCDP) + snapshot/act over one persistent stealth identity (see ARCHITECTURE.md §11b)
