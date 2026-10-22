@@ -392,6 +392,12 @@ export interface ProviderCapabilities {
   typing?: boolean;
   reactions?: boolean;
   reactionKinds?: Array<"unicode" | "custom" | "text">;
+  /**
+   * Outbound `:shortcode:` text in a message body renders as the channel's custom
+   * emoji (Matrix, Discord). Absent/false: a shortcode is delivered literally.
+   * Read by workspace prompt conditions (`customEmoji`, ARCHITECTURE.md §9a).
+   */
+  customEmoji?: boolean;
   customEmojiScoped?: boolean;
   mediaUpload?: boolean;
   /** Maximum number of attachments per outbound message. */

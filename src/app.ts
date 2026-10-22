@@ -2287,6 +2287,12 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
     // Per-session workspace root resolver (spec MULTI-AGENT-SUPPORT §4.1/§4.3).
     // Returns the owning agent's resolved workspace root for a timeline key.
     resolveWorkspaceRoot: (timelineKey) => resolveWorkspaceForTimeline(timelineKey)?.workspaceRoot,
+    // Capability-conditional workspace prompt sections (ARCHITECTURE.md §9a): a
+    // session resolves `<!-- if KEY -->` against its own provider's capabilities.
+    resolveProviderCapabilities: (timelineKey) => {
+      const parsed = parseTimelineKey(timelineKey);
+      return parsed ? providers.get(parsed.provider)?.capabilities : undefined;
+    },
     // Refusal handling (spec REFUSAL-HANDLING §8): the one check catalogue built
     // above classifies hard refusals; the rules may redo them on another model.
     refusals: { catalogue: checkCatalogue, rules: refusalRules },

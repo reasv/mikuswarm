@@ -36,7 +36,7 @@ import {
   resolveModelChain,
   type BuiltModelFallback,
 } from "./model-fallback.js";
-import { loadWorkspace, renderSystemPrompt } from "../workspace/index.js";
+import { loadWorkspace, renderSystemPrompt, promptConditionsFor, resolveWorkspaceText } from "../workspace/index.js";
 import type { WorkspaceContent, SessionTypeConfig, SkillMeta, RoutedSatellite } from "../workspace/types.js";
 import { ROUTING_PROACTIVE, routingTasksOf, type RoutingVerdict } from "../decisions/points/routing.js";
 import { resolveWorkspacePath } from "../tools/workspace.js";
@@ -57,7 +57,7 @@ import {
   type PromptCacheBaseline,
   type SessionUsageTotals,
 } from "./usage.js";
-import type { AttachmentMeta, CanonicalChatEvent } from "../types.js";
+import type { AttachmentMeta, CanonicalChatEvent, ProviderCapabilities } from "../types.js";
 import type {
   BudgetHooks,
   UserLimitContext,
@@ -227,6 +227,14 @@ export interface AgentFactoryOptions {
    *   callers can log and discard the session, not fall back to a random root.
    */
   resolveWorkspaceRoot?: (timelineKey: string) => string | undefined;
+  /**
+   * The chat provider capabilities of a timeline key's provider (ARCHITECTURE.md
+   * §9a "Conditional sections"): workspace prompt files resolve their
+   * `<!-- if KEY -->` sections against them, per session, since one agent can
+   * serve several platforms. Absent, or undefined for a key → every condition
+   * true (the unconditional render).
+   */
+  resolveProviderCapabilities?: (timelineKey: string) => ProviderCapabilities | undefined;
   /**
   /**
    * Resolve the owning agent name for a timeline key. Shared by TWO features
@@ -803,7 +811,7 @@ export class AgentSessionFactory {
     let routing: RoutingVerdict | undefined;
     let earlyWorkspace: WorkspaceContent | undefined;
     if (opts?.route && !opts.resume) {
-      earlyWorkspace = await loadWorkspace(workspaceRoot, sessionTypeConfig);
+      earlyWorkspace = await loadWorkspace(workspaceRoot, sessionTypeConfig, this.workspaceLoadOptions(session.timelineKey));
       const routingAgent = this.options.resolveAgentName?.(session.timelineKey) ?? null;
       const routingCatalog = filterTools(filterMcpToolsByAllowlist(tools,
         routingAgent !== null ? this.options.config.agents?.[routingAgent]?.mcp_servers : undefined,
@@ -1988,7 +1996,7 @@ export class AgentSessionFactory {
     const streamFn = withRequestProgress(retryingStreamFn, () => requestProgress);
 
     // Load workspace files from disk at session creation time
-    const workspace = earlyWorkspace ?? (await loadWorkspace(workspaceRoot, sessionTypeConfig));
+    const workspace = earlyWorkspace ?? (await loadWorkspace(workspaceRoot, sessionTypeConfig, this.workspaceLoadOptions(session.timelineKey)));
 
     // Per-agent MCP server allowlist (spec PER-AGENT-MCP-SCOPING): drop tools
     // from MCP servers not in this agent's allowlist, then apply the session-type
@@ -2037,6 +2045,7 @@ export class AgentSessionFactory {
                 createLoadSkillTool({
                   workspaceRoot,
                   skills: workspace.skills,
+                  conditions: workspace.conditions,
                   getRegistry: () => dynRef.registry,
                   logger,
                   sessionId: session.id,
@@ -2826,6 +2835,18 @@ export class AgentSessionFactory {
   }
 
   /**
+   * Workspace load options for a session on `timelineKey`: the conditions of its
+   * provider's capabilities (ARCHITECTURE.md §9a "Conditional sections") and the
+   * logger that reports marker problems.
+   */
+  private workspaceLoadOptions(timelineKey: string) {
+    return {
+      conditions: promptConditionsFor(this.options.resolveProviderCapabilities?.(timelineKey)),
+      logger: this.options.logger,
+    };
+  }
+
+  /**
    * Resolve a routing verdict's tail files (ARCHITECTURE.md §8h).
    *
    * Skill preloads moved to synthetic load_skill calls (W5): this method now only
@@ -2846,7 +2867,14 @@ export class AgentSessionFactory {
       try {
         const absolute = resolveWorkspacePath(ctx.workspaceRoot, source);
         if (absolute === null) throw new Error("outside workspace");
-        tailFiles.push({ source, content: (await readFile(absolute, "utf-8")).trim() });
+        const raw = await readFile(absolute, "utf-8");
+        const content = resolveWorkspaceText(raw, {
+          conditions: ctx.workspace.conditions,
+          logger: this.options.logger,
+          workspaceRoot: ctx.workspaceRoot,
+          source,
+        });
+        tailFiles.push({ source, content: content.trim() });
       } catch (error) {
         logger?.warn("routing_tail_file_unreadable", {
           sessionId: ctx.sessionId,
@@ -2884,7 +2912,7 @@ export class AgentSessionFactory {
     }
     const sessionTypeConfig = this.resolveSessionType("default");
     const fallbackPrompt = this.options.config.agent.system.fallback_prompt;
-    const workspace = await loadWorkspace(workspaceRoot, sessionTypeConfig);
+    const workspace = await loadWorkspace(workspaceRoot, sessionTypeConfig, this.workspaceLoadOptions(timelineKey));
 
     // Per-agent model override (spec PER-AGENT-MODEL-OVERRIDES §4): mirror
     // create()'s vision derivation so the preview's image-block inclusion matches

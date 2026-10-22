@@ -1,5 +1,6 @@
 import type { CanonicalChatEvent, InboundChatEvent } from "../types.js";
 import type { AgentSessionRecord } from "../agent/session-manager.js";
+import type { PromptConditions } from "./conditions.js";
 
 /**
  * Input for rendering the satellite block's runtime state section.
@@ -72,6 +73,13 @@ export interface RoutedSatellite {
  * Workspace content loaded from disk at session creation time.
  */
 export interface WorkspaceContent {
+  /**
+   * The capability conditions the files, tail and inlined skills were resolved
+   * against (ARCHITECTURE.md §9a "Conditional sections"). Carried so content read
+   * later in the session (`load_skill` bodies, routed tail files) resolves the
+   * same way. Absent = loaded without conditions (every condition true).
+   */
+  conditions?: PromptConditions;
   /** Configuration/capability notices frozen for this session. */
   runtimeNotices?: string[];
   /** Loaded workspace files keyed by filename (e.g. "AGENTS.md" → content). */

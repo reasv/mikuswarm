@@ -59,6 +59,7 @@ export class MatrixProvider implements IChatProvider {
     typing: true,
     reactions: true,
     reactionKinds: ["unicode", "custom", "text"],
+    customEmoji: true,
     customEmojiScoped: false,
     mediaUpload: true,
     maxAttachmentsPerMessage: 1,

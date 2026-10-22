@@ -200,6 +200,7 @@ export class DiscordProvider implements IChatProvider {
     typing: true,
     reactions: true,
     reactionKinds: ["unicode", "custom"],
+    customEmoji: true,
     customEmojiScoped: true,
     mediaUpload: false,
     maxAttachmentsPerMessage: DISCORD_MAX_ATTACHMENTS,

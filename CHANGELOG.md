@@ -23,6 +23,18 @@ fresh, empty Unreleased section above it. Keep this guidance comment in the
 Unreleased section; it is not part of any release's notes.
 -->
 
+### Added
+
+- **Platform-conditional workspace instructions**: workspace prompt files can mark
+  passages with `<!-- if KEY -->` … `<!-- else -->` … `<!-- end -->` (keys such as
+  `reactions`, `customEmoji`, `attachments`, `voiceMessages`, `html`, `history`),
+  resolved per session against the chat platform's capabilities and never shown to
+  the model. The shipped `AGENTS.md`, `TOOLS.md` and `TAIL.md` templates use it, so
+  an agent on a platform without custom emoji or reactions (IRC) is no longer told
+  to write `:shortcode:` emoji, react, upload media or send HTML; Matrix renders the
+  same text as before. Existing workspaces pick up the new templates through the
+  usual reconcile rules (unmodified copies update, edited ones get a drift notice).
+
 ## [v0.6.0] - 2026-10-22
 
 ### Added

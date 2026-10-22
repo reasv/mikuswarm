@@ -306,6 +306,7 @@ export class IrcProvider implements IChatProvider {
   readonly capabilities: ProviderCapabilities = {
     typing: true,
     reactions: false,
+    customEmoji: false,
     mediaUpload: false,
     maxAttachmentsPerMessage: 0,
     maxMessageChars: STATIC_MAX_CHARS,

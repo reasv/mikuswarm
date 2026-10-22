@@ -7,6 +7,8 @@ import type { SkillIndex } from "../workspace/types.js";
 import type { DynamicToolRegistry } from "../agent/dynamic-tools.js";
 import type { Logger } from "../observability/logger.js";
 import { renderToolBlock } from "../context/tool-block.js";
+import { resolveWorkspaceText } from "../workspace/loader.js";
+import type { PromptConditions } from "../workspace/conditions.js";
 
 /**
  * `load_skill` (spec DYNAMIC-TOOL-LOADING §5): THE sanctioned way to use a
@@ -41,6 +43,12 @@ export interface LoadSkillContext {
   getRegistry: () => DynamicToolRegistry | undefined;
   logger?: Logger;
   sessionId: string;
+  /**
+   * The session's capability conditions (ARCHITECTURE.md §9a "Conditional
+   * sections"): the skill body's `<!-- if KEY -->` sections resolve against them.
+   * Absent = every condition true.
+   */
+  conditions?: PromptConditions;
 }
 
 export function createLoadSkillTool(context: LoadSkillContext): AgentTool {
@@ -94,6 +102,12 @@ export function createLoadSkillTool(context: LoadSkillContext): AgentTool {
       if (body === undefined) {
         throw new Error(`Skill "${name}" could not be read from ${meta.path}.`);
       }
+      body = resolveWorkspaceText(body, {
+        conditions: context.conditions,
+        logger: context.logger,
+        workspaceRoot: context.workspaceRoot,
+        source: meta.path,
+      });
 
       if (!skillRequirementsMet(liveRequirements, registry.catalogNames())) throw new Error(`Skill "${name}" requires a capability unavailable in this session.`);
 
