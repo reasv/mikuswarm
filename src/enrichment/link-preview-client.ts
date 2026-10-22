@@ -1,5 +1,6 @@
 import { readFile, unlink } from "node:fs/promises";
 import type { FetchClient } from "./fetch-client.js";
+import { bareMime, resolveMediaType } from "../media/sniff.js";
 
 /**
  * source_kind for previews scraped by the direct-HTTP og:/twitter: fallback.
@@ -38,12 +39,29 @@ function escapeRegExp(s: string): string {
  */
 function htmlDecode(s: string): string {
   return s
+    .replace(/&#x([0-9a-f]{1,6});/gi, (m, hex: string) => codePoint(parseInt(hex, 16), m))
+    .replace(/&#(\d{1,7});/g, (m, dec: string) => codePoint(parseInt(dec, 10), m))
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&apos;/g, "'");
+}
+
+function codePoint(n: number, fallback: string): string {
+  try {
+    return String.fromCodePoint(n);
+  } catch {
+    return fallback;
+  }
+}
+
+/** The document `<title>`, whitespace-collapsed and entity-decoded. */
+function extractTitleTag(html: string): string | undefined {
+  const m = /<title[^>]*>([^<]{1,1000})<\/title>/i.exec(html);
+  const title = m ? htmlDecode(m[1].replace(/\s+/g, " ").trim()) : "";
+  return title || undefined;
 }
 
 /**
@@ -70,6 +88,13 @@ function extractMetaContent(html: string, ...keys: string[]): string | undefined
     if (m2) return htmlDecode(m2[1].trim());
   }
   return undefined;
+}
+
+/** Thrown by the head inspector to stop a scrape early; `media` marks a media URL. */
+class StopScrape extends Error {
+  constructor(readonly media: boolean) {
+    super(media ? "media" : "not html");
+  }
 }
 
 export interface DirectLinkPreviewResult {
@@ -106,13 +131,19 @@ export class DirectLinkPreviewClient {
     bodyText: string;
     maxPreviews: number;
     excludeUrls?: Set<string>;
+    /**
+     * Called for each URL whose response turned out to be media (by its bytes or
+     * Content-Type, whatever the URL looks like). The scrape stops after the
+     * first few KB; the enrichment worker downloads such URLs as linked media.
+     */
+    onMedia?: (url: string) => void;
   }): Promise<DirectLinkPreviewResult[]> {
     const urls = extractUrls(params.bodyText)
       .filter((u) => !params.excludeUrls?.has(u))
       .slice(0, params.maxPreviews);
     if (urls.length === 0) return [];
 
-    const results = await Promise.allSettled(urls.map((url) => this.scrapeUrl(url)));
+    const results = await Promise.allSettled(urls.map((url) => this.scrapeUrl(url, params.onMedia)));
     return results
       .filter((r): r is PromiseFulfilledResult<DirectLinkPreviewResult | null> => r.status === "fulfilled")
       .map((r) => r.value)
@@ -120,34 +151,48 @@ export class DirectLinkPreviewClient {
   }
 
   /**
-   * Fetch one URL and scrape og:/twitter: meta tags from the HTML response.
-   * Returns null on network failure, non-2xx status, non-HTML content type,
-   * or when no title or description could be found.
+   * Fetch one URL and scrape og:/twitter: meta tags from the HTML response,
+   * falling back to `<title>` and `<meta name="description">` (as Synapse's
+   * previewer does). Only the first `maxResponseBytes` of a page are read — the
+   * metadata lives in `<head>` — so a large page is truncated, never a failure.
+   * A media response (by its leading bytes or Content-Type) is reported through
+   * `onMedia` and abandoned after its first few KB; any other non-HTML response
+   * is abandoned the same way. Returns null on network failure, non-2xx status,
+   * non-HTML content, or when no title or description could be found.
    */
-  private async scrapeUrl(url: string): Promise<DirectLinkPreviewResult | null> {
+  private async scrapeUrl(url: string, onMedia?: (url: string) => void): Promise<DirectLinkPreviewResult | null> {
     let filePath: string | undefined;
     try {
-      const result = await this.fetchClient.fetch(url, { maxBytes: this.maxResponseBytes });
+      const result = await this.fetchClient.fetch(url, {
+        maxBytes: this.maxResponseBytes,
+        truncate: true,
+        inspectHead: (head, contentType) => {
+          const ct = bareMime(contentType) ?? "";
+          const html =
+            ct.includes("text/html") ||
+            ct.includes("application/xhtml") ||
+            (!ct && /^\s*(<!doctype html|<html)/i.test(head.subarray(0, 256).toString("latin1")));
+          if (resolveMediaType(head, contentType)) throw new StopScrape(true);
+          if (!html) throw new StopScrape(false);
+        },
+      });
       filePath = result.path;
 
       if (result.statusCode < 200 || result.statusCode >= 300) return null;
 
-      // Only scrape HTML responses; skip images, binary downloads, etc.
-      const ct = (result.contentType ?? "").toLowerCase();
-      if (!ct.includes("text/html") && !ct.includes("application/xhtml")) return null;
-
       const html = await readFile(filePath, "utf8").catch(() => null);
       if (!html) return null;
 
-      const title = extractMetaContent(html, "og:title", "twitter:title");
-      const description = extractMetaContent(html, "og:description", "twitter:description");
+      const title = extractMetaContent(html, "og:title", "twitter:title") ?? extractTitleTag(html);
+      const description = extractMetaContent(html, "og:description", "twitter:description", "description");
       const siteName = extractMetaContent(html, "og:site_name");
 
       // Only emit a row if there's something useful.
       if (!title && !description) return null;
 
       return { url, title, description, siteName, sourceKind: DIRECT_SCRAPE_SOURCE_KIND };
-    } catch {
+    } catch (error) {
+      if (error instanceof StopScrape && error.media) onMedia?.(url);
       return null;
     } finally {
       if (filePath) await unlink(filePath).catch(() => {});

@@ -455,8 +455,9 @@ const TWITTER_ONLY_HTML = `<!DOCTYPE html>
 <meta name="twitter:description" content="Twitter only description">
 </head><body></body></html>`;
 
+// No og:/twitter: tags and no <title>/<meta name="description"> fallback either.
 const NO_META_HTML = `<!DOCTYPE html>
-<html><head><title>No OG</title></head><body><p>no meta</p></body></html>`;
+<html><head></head><body><p>no meta</p></body></html>`;
 
 test("DirectLinkPreviewClient: scrapes og: meta from fixture HTML (og: wins over twitter:)", async () => {
   const stub = stubFetch((url) => {
@@ -526,7 +527,7 @@ test("DirectLinkPreviewClient: returns empty array when no title or description 
       bodyText: `http://${PUBLIC_IP}/no-og`,
       maxPreviews: 3,
     });
-    assert.equal(results.length, 0, "no result when og/twitter meta is absent");
+    assert.equal(results.length, 0, "no result when og/twitter meta and the title/description fallbacks are absent");
   } finally {
     stub.restore();
     client.stop();

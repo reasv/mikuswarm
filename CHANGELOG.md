@@ -48,6 +48,12 @@ Unreleased section; it is not part of any release's notes.
   only as a last hint. A URL that turns out to be a web page is dropped after its
   first few KB with an error saying what it is, instead of being downloaded or
   sent as a broken image.
+- **Link previews on IRC and Discord**: the built-in page previewer (used where
+  the chat platform supplies none) no longer fails on pages larger than 128 KB,
+  which covered most real sites; it reads the page head and falls back to the
+  page `<title>` and description when there are no Open Graph tags. A link that
+  serves an image, video or audio file without looking like one is now
+  downloaded and captioned as linked media.
 - **Trigger media captioned on Discord and IRC**: a trigger message's media (its
   attachments, images linked in its text, and link-preview media such as an X
   post's photos) is now captioned and shown to the model as image blocks on every

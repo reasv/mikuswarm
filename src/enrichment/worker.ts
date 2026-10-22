@@ -139,6 +139,18 @@ export class EnrichmentWorker {
   private readonly xUrlExclusions = new Set<string>();
 
   /**
+   * URLs the direct link-preview scraper found to serve media (by content, not
+   * by their look), per body context. `processLinkedMedia` downloads them as
+   * linked media alongside the URLs `extractLinkedMediaUrls` picks by shape, so
+   * an extensionless image link on a provider without a provider previewer
+   * (IRC, Discord) is still captioned.
+   */
+  private readonly directMediaUrls: Record<"message" | "reply", Set<string>> = {
+    message: new Set<string>(),
+    reply: new Set<string>(),
+  };
+
+  /**
    * Raw YouTube video URLs seen by the YouTube enrichment partition (message +
    * reply bodies). `processLinkedMedia` excludes these (they were already
    * partitioned into the YouTube stage and must not be double-counted as
@@ -669,6 +681,7 @@ export class EnrichmentWorker {
             bodyText: filteredBody,
             maxPreviews: this.options.maxPreviewsPerMessage,
             excludeUrls: ingestUrls,
+            onMedia: (url) => this.directMediaUrls[context].add(url),
           });
           sources = directResults.map((r) => ({
             url: r.url,
@@ -1882,6 +1895,10 @@ export class EnrichmentWorker {
       ...this.yotsubaUrlExclusions,
     ]);
     const urls = extractLinkedMediaUrls(bodyText, previewUrls);
+    const scraped = this.directMediaUrls[role === "linked_media" ? "message" : "reply"];
+    for (const url of scraped) {
+      if (!previewUrls.has(url) && !urls.includes(url)) urls.push(url);
+    }
     if (urls.length === 0) return;
 
     const downloads = urls.map(async (url, index) => {
