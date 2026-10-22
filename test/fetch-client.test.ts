@@ -238,3 +238,125 @@ test("with the egress guard disabled, a private host is NOT rejected (network la
     client.stop();
   }
 });
+
+// ---------------------------------------------------------------------------
+// truncate + inspectHead: stop a transfer early instead of downloading it all.
+// ---------------------------------------------------------------------------
+
+/** Stub fetch with a lazily pulled body of `chunks` × `chunkSize` bytes; counts pulls. */
+function stubStreamingFetch(opts: { chunks: number; chunkSize: number; first?: Buffer; contentType: string; status?: number }) {
+  const original = globalThis.fetch;
+  const state = { pulled: 0, cancelled: false };
+  globalThis.fetch = (async () => {
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (state.pulled >= opts.chunks) {
+          controller.close();
+          return;
+        }
+        const chunk = state.pulled === 0 && opts.first ? opts.first : Buffer.alloc(opts.chunkSize, 0x61);
+        state.pulled++;
+        controller.enqueue(new Uint8Array(chunk));
+      },
+      cancel() {
+        state.cancelled = true;
+      },
+    });
+    return new Response(body, { status: opts.status ?? 200, headers: { "content-type": opts.contentType } });
+  }) as typeof globalThis.fetch;
+  return { state, restore: () => void (globalThis.fetch = original) };
+}
+
+test("truncate keeps the first maxBytes and stops reading instead of failing", async () => {
+  const stub = stubStreamingFetch({ chunks: 1000, chunkSize: 1024, contentType: "text/html" });
+  const client = makeClient();
+  let path: string | undefined;
+  try {
+    const result = await client.fetch(`http://${PUBLIC_IP_A}/big.html`, { maxBytes: 4000, truncate: true });
+    path = result.path;
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.sizeBytes, 4000);
+    assert.equal(result.truncated, true);
+    const { readFile } = await import("node:fs/promises");
+    assert.equal((await readFile(result.path)).byteLength, 4000);
+    assert.ok(stub.state.pulled < 20, `stopped early (pulled ${stub.state.pulled} chunks)`);
+  } finally {
+    stub.restore();
+    if (path) await rm(path, { force: true });
+    client.stop();
+  }
+});
+
+test("without truncate an oversized body still fails with the size-cap error", async () => {
+  const stub = stubStreamingFetch({ chunks: 10, chunkSize: 1024, contentType: "text/html" });
+  const client = makeClient();
+  try {
+    await assert.rejects(() => client.fetch(`http://${PUBLIC_IP_A}/big.html`, { maxBytes: 4000 }), /Response exceeded 4000 bytes/);
+  } finally {
+    stub.restore();
+    client.stop();
+  }
+});
+
+test("inspectHead sees the leading bytes + Content-Type and can abort the download", async () => {
+  const stub = stubStreamingFetch({ chunks: 1000, chunkSize: 1024, first: Buffer.from("<!DOCTYPE html><html>"), contentType: "text/html" });
+  const client = makeClient();
+  let seen: { head: string; contentType?: string } | undefined;
+  try {
+    await assert.rejects(
+      () =>
+        client.fetch(`http://${PUBLIC_IP_A}/media/abc`, {
+          inspectHead: (head, contentType) => {
+            seen = { head: head.subarray(0, 15).toString(), contentType };
+            throw new Error("not an image");
+          },
+        }),
+      /not an image/,
+    );
+    assert.equal(seen?.head, "<!DOCTYPE html>");
+    assert.equal(seen?.contentType, "text/html");
+    assert.ok(stub.state.pulled <= 6, `aborted after the head (pulled ${stub.state.pulled} chunks)`);
+  } finally {
+    stub.restore();
+    client.stop();
+  }
+});
+
+test("inspectHead that accepts lets the whole body through intact (short bodies included)", async () => {
+  const jpegHead = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  for (const chunks of [1, 12]) {
+    const stub = stubStreamingFetch({ chunks, chunkSize: 1000, first: jpegHead, contentType: "application/octet-stream" });
+    const client = makeClient();
+    let path: string | undefined;
+    let calls = 0;
+    try {
+      const result = await client.fetch(`http://${PUBLIC_IP_A}/media/abc`, { inspectHead: () => void calls++ });
+      path = result.path;
+      assert.equal(calls, 1, "inspected exactly once");
+      assert.equal(result.sizeBytes, jpegHead.byteLength + (chunks - 1) * 1000);
+      const { readFile } = await import("node:fs/promises");
+      const bytes = await readFile(result.path);
+      assert.deepEqual(bytes.subarray(0, jpegHead.byteLength), jpegHead);
+      assert.equal(bytes.byteLength, result.sizeBytes);
+    } finally {
+      stub.restore();
+      if (path) await rm(path, { force: true });
+      client.stop();
+    }
+  }
+});
+
+test("inspectHead is not called for a non-2xx response", async () => {
+  const stub = stubStreamingFetch({ chunks: 1, chunkSize: 100, contentType: "text/html", status: 404 });
+  const client = makeClient();
+  let path: string | undefined;
+  try {
+    const result = await client.fetch(`http://${PUBLIC_IP_A}/missing`, { inspectHead: () => assert.fail("must not inspect a 404") });
+    path = result.path;
+    assert.equal(result.statusCode, 404);
+  } finally {
+    stub.restore();
+    if (path) await rm(path, { force: true });
+    client.stop();
+  }
+});

@@ -1,5 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
-import path from "node:path";
+import { readFile, stat, unlink } from "node:fs/promises";
 import sharp from "sharp";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "@earendil-works/pi-ai";
@@ -12,6 +11,15 @@ import {
   containsEmbeddedRasterDataUri,
   type ImageProcessingOptions,
 } from "../media/index.js";
+import {
+  describeContent,
+  mimeFromExtensionHint,
+  requireMediaHead,
+  sniffImageMime,
+  sniffMedia,
+} from "../media/sniff.js";
+import type { FetchClient } from "../enrichment/fetch-client.js";
+import { cloudflareChallengeMessage, isCloudflareChallenge } from "../net/cloudflare.js";
 
 export interface ReadImageToolContext {
   workspaceRoot: string;
@@ -24,7 +32,21 @@ export interface ReadImageToolContext {
    * ships as-is.
    */
   inferenceImageOptions: ImageProcessingOptions;
+  /**
+   * Fetches `http(s)` URLs (egress guard, proxy, per-host limiter). Absent ⇒
+   * the tool accepts workspace paths only and says so when given a URL.
+   */
+  fetchClient?: FetchClient;
+  /**
+   * Ceiling on the SOURCE image (file or download) before conditioning, in raw
+   * bytes. Larger images are downscaled/re-encoded to fit `maxImageBytes`, so
+   * this only bounds memory and transfer. Default {@link READ_IMAGE_MAX_SOURCE_BYTES}.
+   */
+  maxSourceBytes?: number;
 }
+
+/** Default {@link ReadImageToolContext.maxSourceBytes}: 50 MiB. */
+export const READ_IMAGE_MAX_SOURCE_BYTES = 50 * 1024 * 1024;
 
 /**
  * Cap on bytes we'll string-convert from a buffer for SVG embed scanning.
@@ -44,16 +66,11 @@ export function base64ByteSize(rawBytes: number): number {
   return 4 * Math.ceil(rawBytes / 3);
 }
 
-const MIME_BY_EXT: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".svg": "image/svg+xml",
-};
-
-const SUPPORTED_EXT_LIST = Object.keys(MIME_BY_EXT).join(", ");
+/**
+ * Formats every vision provider accepts as-is. Anything else that decodes
+ * (BMP, TIFF, AVIF, …) is re-encoded before it is attached.
+ */
+const PASSTHROUGH_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 function isPixelLimitError(error: unknown): boolean {
   // sharp throws an Error whose message includes "Input image exceeds pixel limit"
@@ -129,10 +146,12 @@ async function rasterizeSvgToPng(buffer: Buffer, maxBase64Bytes: number, relPath
 }
 
 /**
- * Bring a raster down to the inference pixel budget. A byte cap alone is not
- * enough: a well-compressed JPEG can be several megapixels in under 1 MB, and
- * some vision servers fail on inputs that large. Images already within the
- * budget are returned untouched (no lossy re-encode of small screenshots).
+ * Bring a raster down to the inference pixel budget AND the encoded byte budget.
+ * A byte cap alone is not enough: a well-compressed JPEG can be several
+ * megapixels in under 1 MB, and some vision servers fail on inputs that large.
+ * Conversely a large photo over the byte budget is re-compressed to fit rather
+ * than rejected. Images already within both budgets, in a format every provider
+ * accepts, are returned untouched (no lossy re-encode of small screenshots).
  */
 async function conditionRaster(
   raw: Buffer,
@@ -154,7 +173,12 @@ async function conditionRaster(
     throw new Error(`Could not read image dimensions: ${relPath}`);
   }
   const target = computeTargetDimensions(width, height, options);
-  if (target.width === width && target.height === height) {
+  if (
+    target.width === width &&
+    target.height === height &&
+    PASSTHROUGH_MIME_TYPES.has(mimeType) &&
+    base64ByteSize(raw.byteLength) <= maxBase64Bytes
+  ) {
     return { data: raw, mimeType };
   }
   // `maxBase64Bytes` is an encoded budget; the conditioner targets raw bytes.
@@ -171,118 +195,139 @@ async function conditionRaster(
   return { data: conditioned.buffer, mimeType: conditioned.mimeType };
 }
 
-/**
- * Identify the actual image format from the first few bytes of the file. Returns
- * the canonical MIME type or `null` if the bytes don't match any supported format.
- *
- * Mirrors `inferModalityFromMagicBytes` in `src/tools/media.ts` but returns the
- * specific image MIME (read_image needs the precise type, not just modality).
- */
-function sniffImageMime(buf: Buffer): string | null {
-  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-    return "image/png";
+function isHttpUrl(value: string): boolean {
+  return /^https?:\/\//i.test(value);
+}
+
+function mb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+/** Fetch an image URL into memory: aborts early on non-image content, bounded by `maxSourceBytes`. */
+async function fetchImageUrl(
+  fetchClient: FetchClient,
+  url: string,
+  maxSourceBytes: number,
+): Promise<{ raw: Buffer; contentType?: string }> {
+  let fetched;
+  try {
+    fetched = await fetchClient.fetch(url, {
+      maxBytes: maxSourceBytes,
+      // Decide by the first bytes (then Content-Type), never by the URL's path:
+      // a web page behind the URL costs one small read, not a full download.
+      inspectHead: requireMediaHead(["image"], "The URL", url),
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (/exceeded \d+ bytes/.test(msg)) {
+      throw new Error(`Image at ${url} is larger than ${mb(maxSourceBytes)}; read_image will not download it.`);
+    }
+    if (/not an image/.test(msg)) {
+      throw new Error(
+        `${msg}: ${url}. If this is a page that shows an image, open the page and pass the image's own URL; ` +
+          "for video or audio use the `media` tool.",
+      );
+    }
+    throw new Error(`Failed to fetch image ${url}: ${msg}`);
   }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return "image/jpeg";
+  try {
+    const raw = await readFile(fetched.path);
+    if (fetched.statusCode < 200 || fetched.statusCode >= 300) {
+      const text = raw.subarray(0, 8192).toString("utf8");
+      if (isCloudflareChallenge({ status: fetched.statusCode, bodyText: text })) {
+        throw new Error(cloudflareChallengeMessage(new URL(url).host, fetched.statusCode, "image fetch"));
+      }
+      throw new Error(`Failed to fetch image ${url}: HTTP ${fetched.statusCode}`);
+    }
+    return { raw, contentType: fetched.contentType };
+  } finally {
+    await unlink(fetched.path).catch(() => {});
   }
-  if (buf.length >= 6 && buf.subarray(0, 4).toString("ascii") === "GIF8" &&
-      (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61) {
-    return "image/gif";
-  }
-  if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" &&
-      buf.subarray(8, 12).toString("ascii") === "WEBP") {
-    return "image/webp";
-  }
-  // SVG: tolerate a UTF-8 BOM and leading whitespace, then look for "<".
-  // The presence of "<svg" or "<?xml" both indicate SVG. We don't try to fully
-  // validate — sharp/librsvg will reject non-SVG XML on rasterize.
-  let i = 0;
-  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) i = 3;
-  while (i < buf.length && (buf[i] === 0x20 || buf[i] === 0x09 || buf[i] === 0x0a || buf[i] === 0x0d)) i++;
-  if (i < buf.length && buf[i] === 0x3c /* '<' */) {
-    const head = buf.subarray(i, Math.min(buf.length, i + 256)).toString("ascii").toLowerCase();
-    if (head.startsWith("<svg") || head.includes("<svg")) return "image/svg+xml";
-    if (head.startsWith("<?xml")) return "image/svg+xml";
-  }
-  return null;
 }
 
 export function createReadImageTool(context: ReadImageToolContext): AgentTool {
+  const maxSourceBytes = context.maxSourceBytes ?? READ_IMAGE_MAX_SOURCE_BYTES;
   return {
     name: "read_image",
     label: "Read image",
     description:
-      `Read an image file from the workspace (${SUPPORTED_EXT_LIST}; .svg is rasterized to PNG before being sent to the model) and attach it directly to your context. ` +
-      "Use this instead of `media` when you want to look at the image yourself rather than get a textual caption. " +
-      "Workspace paths only. To inspect an image from a URL, save it to the workspace via the `media` tool or download it explicitly first. " +
+      "Look at an image yourself: attach it directly to your context. `path` is a workspace file " +
+      (context.fetchClient ? "or an http(s) image URL " : "") +
+      "(PNG, JPEG, GIF, WebP, BMP, TIFF, AVIF or SVG; the format is detected from the content, so names without an extension are fine). " +
+      "Use this instead of `media` when you want to see the image rather than get a textual caption. " +
       "Images already attached to the current user message are visible without calling any tool. " +
-      "Large images are downscaled before attaching; files over the per-model image-size limit are rejected.",
+      "Large images are downscaled and re-compressed to fit the model's image-size limit.",
     parameters: Type.Object({
-      path: Type.String(),
+      path: Type.String({
+        description: context.fetchClient ? "Workspace path or http(s) URL of the image." : "Workspace path of the image.",
+      }),
     }),
     execute: async (_toolCallId, params) => {
       const args = params as { path: string };
-      const absolute = resolveWorkspacePath(context.workspaceRoot, args.path);
-      const relPath = workspaceRelative(context.workspaceRoot, absolute);
-
-      const ext = path.extname(absolute).toLowerCase();
-      const declaredMimeType = MIME_BY_EXT[ext];
-      if (!declaredMimeType) {
-        throw new Error(`Unsupported image format: ${ext || "(no extension)"}. Supported: ${SUPPORTED_EXT_LIST}`);
-      }
-
-      const info = await stat(absolute);
-      if (!info.isFile()) {
-        throw new Error(`Not a regular file: ${relPath}`);
-      }
-      // The cap is on the base64-encoded inline payload, not the raw file
-      // size: providers measure their per-image budget against the encoded
-      // bytes shipped over the wire. Raw bytes inflate ~4/3 in base64, so a
-      // file just under the raw limit can still overshoot the encoded limit.
+      const source = args.path.trim();
       const maxBytes = context.maxImageBytes;
-      const statBase64Size = base64ByteSize(info.size);
-      if (statBase64Size > maxBytes) {
-        throw new Error(
-          `Image base64 size ${(statBase64Size / (1024 * 1024)).toFixed(1)}MB exceeds image_input_bytes ${(maxBytes / (1024 * 1024)).toFixed(1)}MB`,
-        );
+
+      let raw: Buffer;
+      let label: string;
+      let contentType: string | undefined;
+      let sizeBytes: number;
+      let detailsPath: string;
+      if (isHttpUrl(source)) {
+        if (!context.fetchClient) {
+          throw new Error("read_image reads workspace files only here; save the image to the workspace first, then pass its path.");
+        }
+        ({ raw, contentType } = await fetchImageUrl(context.fetchClient, source, maxSourceBytes));
+        label = source;
+        detailsPath = source;
+        sizeBytes = raw.byteLength;
+      } else {
+        const absolute = resolveWorkspacePath(context.workspaceRoot, source);
+        const relPath = workspaceRelative(context.workspaceRoot, absolute);
+        const info = await stat(absolute);
+        if (!info.isFile()) {
+          throw new Error(`Not a regular file: ${relPath}`);
+        }
+        if (info.size > maxSourceBytes) {
+          throw new Error(`Image file ${relPath} is ${mb(info.size)}, over the ${mb(maxSourceBytes)} read_image source limit.`);
+        }
+        raw = await readFile(absolute);
+        // Re-check after readFile: defends against the TOCTOU window between
+        // stat() and readFile() where a controlled writer could grow the file.
+        // Everything downstream (decode, SVG rasterize) is sized off this buffer.
+        if (raw.byteLength > maxSourceBytes) {
+          throw new Error(`Image file ${relPath} is ${mb(raw.byteLength)}, over the ${mb(maxSourceBytes)} read_image source limit.`);
+        }
+        label = relPath;
+        detailsPath = relPath;
+        sizeBytes = info.size;
       }
 
-      const raw = await readFile(absolute);
-      // Re-check after readFile: defends against the TOCTOU window between
-      // stat() and readFile() where a controlled writer could grow the file.
-      // The bound also matters because everything downstream (base64 inflate,
-      // SVG rasterize) is sized off this buffer.
-      const rawBase64Size = base64ByteSize(raw.byteLength);
-      if (rawBase64Size > maxBytes) {
-        throw new Error(
-          `Image base64 size ${(rawBase64Size / (1024 * 1024)).toFixed(1)}MB exceeds image_input_bytes ${(maxBytes / (1024 * 1024)).toFixed(1)}MB`,
-        );
-      }
-
-      // Sniff the magic bytes and confirm they agree with the extension-derived
-      // MIME. Providers (Anthropic, OpenAI, etc.) reject images whose body
-      // doesn't match the declared MIME with an opaque error; failing here gives
-      // the agent an actionable diagnostic instead.
+      // The format comes from the bytes, never the name: CDN URLs and the files
+      // saved from them often have no extension, a size suffix after it
+      // (`photo.jpg:orig`) or one that lies. Providers reject an image whose body
+      // doesn't match its declared MIME, so the sniffed type is also what we send.
       const sniffedMimeType = sniffImageMime(raw);
       if (sniffedMimeType === null) {
+        const other = sniffMedia(raw);
+        if (other) {
+          throw new Error(`${label} is ${other.kind === "audio" ? "an" : "a"} ${other.kind} file (${other.mimeType}), not an image. Use the \`media\` tool for video and audio.`);
+        }
+        const hinted = mimeFromExtensionHint(source);
         throw new Error(
-          `Could not determine image format from file contents: ${relPath} (extension claims ${declaredMimeType})`,
-        );
-      }
-      if (sniffedMimeType !== declaredMimeType) {
-        throw new Error(
-          `Image content does not match extension: ${relPath} has ${declaredMimeType} extension but bytes are ${sniffedMimeType}`,
+          `${label} is not an image: its content is ${describeContent(raw, contentType)}` +
+            (hinted?.startsWith("image/") ? ` (the name suggests ${hinted}, but the bytes are not an image)` : "") +
+            ". read_image accepts PNG, JPEG, GIF, WebP, BMP, TIFF, AVIF and SVG content.",
         );
       }
 
       let data: string;
       let mimeType: string;
-      if (ext === ".svg") {
-        const png = await rasterizeSvgToPng(raw, maxBytes, relPath);
+      if (sniffedMimeType === "image/svg+xml") {
+        const png = await rasterizeSvgToPng(raw, maxBytes, label);
         data = png.toString("base64");
         mimeType = "image/png";
       } else {
-        const conditioned = await conditionRaster(raw, declaredMimeType, maxBytes, context.inferenceImageOptions, relPath);
+        const conditioned = await conditionRaster(raw, sniffedMimeType, maxBytes, context.inferenceImageOptions, label);
         data = conditioned.data.toString("base64");
         mimeType = conditioned.mimeType;
       }
@@ -292,7 +337,7 @@ export function createReadImageTool(context: ReadImageToolContext): AgentTool {
           { type: "text", text: `Read image file [${mimeType}]` },
           { type: "image", data, mimeType },
         ],
-        details: { path: relPath, mimeType, sizeBytes: info.size },
+        details: { path: detailsPath, mimeType, sizeBytes },
       };
     },
   };

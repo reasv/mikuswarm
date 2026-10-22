@@ -15,6 +15,14 @@ import { FX_TWITTER_SOURCE_KIND } from "../fxtwitter/types.js";
 import { buildTweetNode, renderFlatDescription } from "../fxtwitter/format.js";
 import { extractXStatusUrls, stripXStatusUrls, type XStatusRef } from "../fxtwitter/url.js";
 import { DirectLinkPreviewClient } from "./link-preview-client.js";
+import {
+  NotMediaError,
+  mediaKindFromMime,
+  mimeFromExtensionHint,
+  readFileHead,
+  requireMediaHead,
+  resolveMediaType,
+} from "../media/sniff.js";
 import path from "node:path";
 import type { YouTubeEnrichmentConfig } from "../youtube/config.js";
 import { YOUTUBE_SOURCE_KIND, formatDuration, type YouTubePreviewPayload } from "../youtube/payload.js";
@@ -1890,7 +1898,12 @@ export class EnrichmentWorker {
 
       let fetchedPath: string | undefined;
       try {
-        const fetched = await this.options.fetchClient.fetch(url);
+        // The candidate was picked by its URL; whether it IS media is decided by
+        // the response's leading bytes (then Content-Type). A page behind an
+        // image-looking URL is abandoned after its first few KB, not downloaded.
+        const fetched = await this.options.fetchClient.fetch(url, {
+          inspectHead: requireMediaHead(["image", "video", "audio"], "Linked URL", url),
+        });
         fetchedPath = fetched.path;
         if (fetched.statusCode < 200 || fetched.statusCode >= 300) {
           await unlink(fetched.path).catch(() => {});
@@ -1900,25 +1913,29 @@ export class EnrichmentWorker {
           result.mediaAssets.push(asset);
           return;
         }
+        const typed = resolveMediaType(await readFileHead(fetched.path), fetched.contentType, url);
         const saved = await moveFileToWorkspace({
           sourcePath: fetched.path,
           workspaceRoot: this.options.workspaceRoot!,
-          originalFilename: urlFilename(url),
-          contentType: fetched.contentType,
+          // A sniffed type names the file (`.jpg` for a JPEG at `/media/<id>`);
+          // the URL's basename is only used when the bytes told us nothing.
+          originalFilename: typed ? undefined : urlFilename(url),
+          contentType: typed?.mimeType ?? fetched.contentType,
           attachSubdir: this.options.attachSubdir,
           store: this.options.store,
         });
         fetchedPath = undefined;
         asset.local_path = saved.localPath;
         asset.content_hash = saved.contentHash;
-        asset.mime_type = fetched.contentType ?? null;
+        asset.mime_type = typed?.mimeType ?? fetched.contentType ?? null;
         asset.download_status = "complete";
         asset.size_bytes = fetched.sizeBytes;
-        if (fetched.contentType) {
-          asset.media_type = inferMediaType(fetched.contentType);
-        }
+        asset.media_type = typed?.kind ?? inferMediaType(fetched.contentType);
       } catch (error) {
         if (fetchedPath) await unlink(fetchedPath).catch(() => {});
+        // Not media after all (a web page behind a media-looking URL): no asset.
+        // The link preview stage covers the URL as a page.
+        if (error instanceof NotMediaError) return;
         asset.download_status = "failed";
         asset.download_error = error instanceof Error ? error.message : String(error);
       }
@@ -1960,15 +1977,9 @@ function inferMediaType(contentType?: string): string {
   return "file";
 }
 
+/** Provisional media type from a URL's extension hint, replaced by the sniffed type once downloaded. */
 function inferMediaTypeFromUrl(url: string): string {
-  try {
-    const ext = new URL(url).pathname.split(".").pop()?.toLowerCase();
-    if (!ext) return "file";
-    if (["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"].includes(ext)) return "image";
-    if (["mp4", "webm", "mov"].includes(ext)) return "video";
-    if (["mp3", "ogg", "wav", "flac"].includes(ext)) return "audio";
-  } catch { /* ignore */ }
-  return "file";
+  return mediaKindFromMime(mimeFromExtensionHint(url)) ?? "file";
 }
 
 function urlFilename(url: string): string | undefined {

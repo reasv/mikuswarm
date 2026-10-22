@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -940,7 +941,7 @@ test("read_image rejects non-image files", async () => {
     const tool = createReadImageTool({ workspaceRoot: workspace, maxImageBytes: TEST_MAX_IMAGE_BYTES, inferenceImageOptions: TEST_IMAGE_OPTIONS });
     await assert.rejects(
       () => tool.execute("t1", { path: "notes.txt" }),
-      /Unsupported image format/,
+      /notes\.txt is not an image: its content is text/,
     );
   });
 });
@@ -955,23 +956,32 @@ test("read_image rejects workspace escape", async () => {
   });
 });
 
-test("read_image rejects files whose base64 payload exceeds image_input_bytes", async () => {
+test("read_image re-compresses an image whose payload exceeds image_input_bytes instead of rejecting it", async () => {
   await withWorkspace(async (workspace) => {
-    // The cap is measured against the base64-encoded payload, not raw bytes.
-    // base64(N raw bytes) = 4 * ceil(N / 3). Pick a raw size that's safely
-    // under the cap interpreted-as-raw but over the cap interpreted-as-base64.
-    // limit = 4096 (base64), so the raw-byte budget is ceil(limit * 3 / 4) =
-    // 3072. Writing 3100 raw bytes is under the old raw-byte check but over
-    // the base64 check (4 * ceil(3100 / 3) = 4136 > 4096).
-    const limit = 4096;
-    const filePath = path.join(workspace, "huge.png");
-    await writeFile(filePath, Buffer.alloc(3100));
+    // A noisy PNG within the pixel budget but far over a small byte cap: it used
+    // to be rejected outright ("exceeds image_input_bytes"); it is now re-encoded
+    // to fit, like trigger attachments.
+    const width = 400;
+    const height = 300;
+    const pixels = randomBytes(width * height * 3);
+    const png = await sharp(pixels, { raw: { width, height, channels: 3 } }).png().toBuffer();
+    const limit = 120_000;
+    assert.ok(4 * Math.ceil(png.byteLength / 3) > limit, `fixture must exceed the cap (${png.byteLength} bytes)`);
+    await writeFile(path.join(workspace, "noisy.png"), png);
 
     const tool = createReadImageTool({ workspaceRoot: workspace, maxImageBytes: limit, inferenceImageOptions: TEST_IMAGE_OPTIONS });
-    await assert.rejects(
-      () => tool.execute("t1", { path: "huge.png" }),
-      /Image base64 size.*exceeds image_input_bytes/,
-    );
+    const result = await tool.execute("t1", { path: "noisy.png" });
+    const img = result.content[1] as { type: "image"; data: string; mimeType: string };
+    assert.equal(img.mimeType, "image/jpeg");
+    assert.ok(img.data.length <= limit, `encoded payload ${img.data.length} must fit the ${limit} cap`);
+  });
+});
+
+test("read_image rejects a source file over maxSourceBytes", async () => {
+  await withWorkspace(async (workspace) => {
+    await writeFile(path.join(workspace, "huge.png"), Buffer.alloc(3100));
+    const tool = createReadImageTool({ workspaceRoot: workspace, maxImageBytes: TEST_MAX_IMAGE_BYTES, inferenceImageOptions: TEST_IMAGE_OPTIONS, maxSourceBytes: 3000 });
+    await assert.rejects(() => tool.execute("t1", { path: "huge.png" }), /over the .* read_image source limit/);
   });
 });
 
@@ -1107,17 +1117,57 @@ test("read_image surfaces a clean error for malformed SVG", async () => {
   });
 });
 
-test("read_image rejects files whose magic bytes don't match the extension", async () => {
+test("read_image types a file by its bytes, not its name (wrong, odd or missing extension)", async () => {
   await withWorkspace(async (workspace) => {
-    // JPEG magic bytes in a file named .png — providers would reject with an
-    // opaque error; the tool should catch this up front.
-    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
-    await writeFile(path.join(workspace, "mislabeled.png"), jpegBytes);
+    const jpeg = await sharp({
+      create: { width: 32, height: 24, channels: 3, background: { r: 10, g: 200, b: 30 } },
+    }).jpeg().toBuffer();
+    // A JPEG named .png, a CDN-style `.jpg:orig` name, and no extension at all.
+    for (const name of ["mislabeled.png", "photo.jpg:orig", "media-id"]) {
+      await writeFile(path.join(workspace, name), jpeg);
+      const tool = createReadImageTool({ workspaceRoot: workspace, maxImageBytes: TEST_MAX_IMAGE_BYTES, inferenceImageOptions: TEST_IMAGE_OPTIONS });
+      const result = await tool.execute("t1", { path: name });
+      const img = result.content[1] as { type: "image"; data: string; mimeType: string };
+      assert.equal(img.mimeType, "image/jpeg", name);
+      assert.equal(img.data, jpeg.toString("base64"), `${name}: shipped as-is`);
+    }
+  });
+});
+
+test("read_image re-encodes formats providers don't accept (BMP) after detecting them by content", async () => {
+  await withWorkspace(async (workspace) => {
+    // Minimal 2x2 24-bit BMP.
+    const header = Buffer.alloc(54);
+    header.write("BM", 0, "latin1");
+    header.writeUInt32LE(54 + 16, 2);
+    header.writeUInt32LE(54, 10);
+    header.writeUInt32LE(40, 14);
+    header.writeInt32LE(2, 18);
+    header.writeInt32LE(2, 22);
+    header.writeUInt16LE(1, 26);
+    header.writeUInt16LE(24, 28);
+    header.writeUInt32LE(16, 34);
+    const rows = Buffer.from([0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+    await writeFile(path.join(workspace, "pic"), Buffer.concat([header, rows]));
     const tool = createReadImageTool({ workspaceRoot: workspace, maxImageBytes: TEST_MAX_IMAGE_BYTES, inferenceImageOptions: TEST_IMAGE_OPTIONS });
-    await assert.rejects(
-      () => tool.execute("t1", { path: "mislabeled.png" }),
-      /does not match extension/,
-    );
+    try {
+      const result = await tool.execute("t1", { path: "pic" });
+      const img = result.content[1] as { type: "image"; mimeType: string };
+      assert.equal(img.mimeType, "image/jpeg");
+    } catch (error) {
+      // libvips builds without a BMP loader report a decode failure, never a
+      // format/extension rejection.
+      assert.match((error as Error).message, /Failed to decode image pic/);
+    }
+  });
+});
+
+test("read_image names video content and points at the media tool", async () => {
+  await withWorkspace(async (workspace) => {
+    const mp4Head = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(16)]);
+    await writeFile(path.join(workspace, "clip.png"), mp4Head);
+    const tool = createReadImageTool({ workspaceRoot: workspace, maxImageBytes: TEST_MAX_IMAGE_BYTES, inferenceImageOptions: TEST_IMAGE_OPTIONS });
+    await assert.rejects(() => tool.execute("t1", { path: "clip.png" }), /clip\.png is a video file \(video\/mp4\), not an image\. Use the `media` tool/);
   });
 });
 
@@ -1128,7 +1178,7 @@ test("read_image rejects files whose bytes don't sniff as any supported format",
     const tool = createReadImageTool({ workspaceRoot: workspace, maxImageBytes: TEST_MAX_IMAGE_BYTES, inferenceImageOptions: TEST_IMAGE_OPTIONS });
     await assert.rejects(
       () => tool.execute("t1", { path: "junk.png" }),
-      /Could not determine image format/,
+      /junk\.png is not an image: its content is text \(the name suggests image\/png, but the bytes are not an image\)/,
     );
   });
 });

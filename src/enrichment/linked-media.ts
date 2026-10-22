@@ -1,10 +1,6 @@
-const URL_REGEX = /https?:\/\/[^\s<>"{}|\\^`\[\]]+/gi;
+import { mediaKindFromMime, mimeFromExtensionHint } from "../media/sniff.js";
 
-const MEDIA_EXTENSIONS = new Set([
-  ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg",
-  ".mp4", ".webm", ".mov",
-  ".mp3", ".ogg", ".wav", ".flac",
-]);
+const URL_REGEX = /https?:\/\/[^\s<>"{}|\\^`\[\]]+/gi;
 
 const IMAGE_HOST_PATTERNS = [
   /^i\.imgur\.com\//,
@@ -13,6 +9,13 @@ const IMAGE_HOST_PATTERNS = [
   /^media\.discordapp\.net\/attachments\//,
 ];
 
+/**
+ * URLs in a message body that are worth downloading as linked media: a media
+ * extension in the path (tolerating `:orig`-style suffixes), a `format=` query
+ * hint (`?format=jpg`), or a known image host. This only picks CANDIDATES — the
+ * download itself decides by the response's bytes (`processLinkedMedia` aborts a
+ * non-media body after its first few KB), so a wrong guess costs one small read.
+ */
 export function extractLinkedMediaUrls(bodyText: string, excludeUrls?: Set<string>): string[] {
   const matches = bodyText.match(URL_REGEX);
   if (!matches) return [];
@@ -27,10 +30,7 @@ export function extractLinkedMediaUrls(bodyText: string, excludeUrls?: Set<strin
 
     try {
       const parsed = new URL(rawUrl);
-      const pathLower = parsed.pathname.toLowerCase();
-      const ext = pathLower.includes(".") ? "." + pathLower.split(".").pop()! : "";
-
-      if (MEDIA_EXTENSIONS.has(ext)) {
+      if (mediaKindFromMime(mimeFromExtensionHint(rawUrl))) {
         results.push(rawUrl);
         continue;
       }

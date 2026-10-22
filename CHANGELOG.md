@@ -37,6 +37,17 @@ Unreleased section; it is not part of any release's notes.
 
 ### Fixed
 
+- **Media is recognized by its content, not its URL or file extension**:
+  `read_image` now takes an image URL directly and reads extensionless CDN links
+  (`…/media/<id>?format=jpg&name=orig`) and files saved from them
+  (`photo.jpg:orig`), which it used to reject as an "unsupported image format".
+  It also re-compresses a large image to fit the model's limit instead of
+  refusing it. `media`, `send_message` attachments, image-generation and
+  `x_search` reference images, and linked media in messages are typed the same
+  way: by the file's bytes, then the server's Content-Type, with the extension
+  only as a last hint. A URL that turns out to be a web page is dropped after its
+  first few KB with an error saying what it is, instead of being downloaded or
+  sent as a broken image.
 - **Trigger media captioned on Discord and IRC**: a trigger message's media (its
   attachments, images linked in its text, and link-preview media such as an X
   post's photos) is now captioned and shown to the model as image blocks on every

@@ -153,6 +153,7 @@ import {
   createReactTool,
   createBashTool,
   createReadImageTool,
+  READ_IMAGE_MAX_SOURCE_BYTES,
   createSearchMemoryTool,
   createRecallMemoryTool,
   createSearchFilesTool,
@@ -7184,7 +7185,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             }
           : undefined,
       }),
-      ...(replyModelSeesImages ? [createReadImageTool({ workspaceRoot: sessionWsRoot, maxImageBytes: resolveReadImageMaxBytes(config, replyModelConfig.image_input_bytes), inferenceImageOptions })] : []),
+      ...(replyModelSeesImages ? [createReadImageTool({ workspaceRoot: sessionWsRoot, maxImageBytes: resolveReadImageMaxBytes(config, replyModelConfig.image_input_bytes), inferenceImageOptions, fetchClient, maxSourceBytes: Math.min(downloadSizeLimit, READ_IMAGE_MAX_SOURCE_BYTES) })] : []),
       createSearchMemoryTool({ workspaceRoot: sessionWsRoot, ...memoryToolHooks }),
       ...(retrieval
         ? [
