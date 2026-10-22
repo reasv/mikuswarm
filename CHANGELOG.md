@@ -37,6 +37,12 @@ Unreleased section; it is not part of any release's notes.
 
 ### Fixed
 
+- **Trigger media captioned on Discord and IRC**: a trigger message's media (its
+  attachments, images linked in its text, and link-preview media such as an X
+  post's photos) is now captioned and shown to the model as image blocks on every
+  chat platform. Only Matrix triggers got this before; on Discord and IRC the
+  trigger group was never saved, so their media stayed uncaptioned. Expect caption
+  spend on Discord and IRC triggers that carry media.
 - **Danbooru behind a Cloudflare challenge**: when Cloudflare challenges the
   server's egress address (common on VPN and datacenter exits), the `danbooru` tool
   now says so, and that retrying will not help, instead of returning an
