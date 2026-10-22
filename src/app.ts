@@ -227,7 +227,11 @@ import { resolveYotsubaConfig, parseYotsubaPreviewPayload, type ResolvedYotsubaC
 import { YotsubaClient } from "./yotsuba/client.js";
 import { planYotsubaUpgrade } from "./yotsuba/upgrade.js";
 import { CaptionWorkerPool, InferenceClient, type MediaModality } from "./captioning/index.js";
-import type { RefusedCaptionAttempt } from "./captioning/inference-client.js";
+import {
+  abandonedAttemptUsageEvent,
+  type AbandonedCaptionAttempt,
+  type RefusedCaptionAttempt,
+} from "./captioning/inference-client.js";
 import { buildInferenceImageOptions } from "./media/index.js";
 import { McpClientPool, adaptMcpTools, type McpServerEntry } from "./mcp/index.js";
 import { SummarizationIndexer, SummarizationWorkerPool, createEscalateSummary, MirrorWorker, buildMirrorTopology } from "./summarization/index.js";
@@ -1525,6 +1529,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
   // Build an InferenceClient for the given modality and chain. All behavioral
   // options (prompt, maxChars, maxTokens, scheduler, media processing) come from
   // the global captioning config; only `chain` varies per-agent (§3).
+  const captionLogger = logger.child("captioning");
   function buildCaptionClient(
     modality: MediaModality,
     chain: ReturnType<typeof resolveModalityChain>,
@@ -1556,6 +1561,12 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
           costUsd: attempt.cost ?? 0,
         });
       },
+      // An attempt abandoned on the wire (timeout/shutdown) may still be billed
+      // upstream: one estimated `caption` ledger row (ARCHITECTURE.md §7a).
+      onAbandonedAttempt: (attempt: AbandonedCaptionAttempt) => {
+        budgetHooks.record?.(abandonedAttemptUsageEvent(attempt));
+      },
+      logger: captionLogger,
     };
     if (modality === "image") {
       return new InferenceClient({
@@ -1566,6 +1577,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
         maxTokens: imageConfig.max_tokens ?? 2048,
         scheduler: llmScheduler,
         isModelAvailable: (logicalId) => budgetHooks.engine?.isModelAvailable(logicalId, { class: "caption" }) ?? true,
+        timeoutMs: imageConfig.timeout_ms,
         imageProcessing: inferenceImageOptions,
         ...refusalOptions,
       });
@@ -7251,6 +7263,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             inlineImageMaxBytes: resolveReadImageMaxBytes(config, replyModelConfig.image_input_bytes),
             inferenceImageOptions,
             httpProxyUrl: config.network?.http_proxy_url,
+            logger: logger.child("image_gen"),
             scheduler: llmScheduler,
             // Bound the scheduler-admission wait by the interactive budget (#14).
             maxWaitMs: config.recovery?.llm_request_max_wait_ms,
@@ -7322,6 +7335,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             fetchClient,
             downloadSizeLimit,
             httpProxyUrl: config.network?.http_proxy_url,
+            logger: logger.child("x_search"),
             cache: xSearchCache,
             agentSessionId: sessionId,
             recordToolUsage,

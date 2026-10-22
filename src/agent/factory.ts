@@ -3247,7 +3247,7 @@ function sumMessageTokenEstimates(messages: AgentMessage[]): number {
 /**
  * Does this trigger event (or its quoted reply) carry an image attachment? Mirrors
  * the builder's own `mediaType === "image" && localPath` predicate
- * (`selectImageAttachments`), kept cheap (no store walk) for the create-time
+ * (`selectImageTiers`), kept cheap (no store walk) for the create-time
  * over-approximation.
  */
 function triggerEventCarriesImage(event: CanonicalChatEvent): boolean {

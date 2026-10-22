@@ -132,8 +132,10 @@ for (const modality of ["video", "audio"] as const) {
 }
 
 test("Responses caption timeout and shutdown abort the fetch", async () => {
+  // Our own deadline is a CaptionTimeoutError (an abandoned call, billed as an
+  // estimate by the client); the shutdown signal stays a neutral AbortError.
   await withServer(() => {}, async (url) => {
-    await assert.rejects(describeMedia({ ...options(url), timeoutMs: 30 }), { name: "AbortError" });
+    await assert.rejects(describeMedia({ ...options(url), timeoutMs: 30 }), { name: "CaptionTimeoutError" });
   });
   const controller = new AbortController();
   await withServer(() => controller.abort(), async (url) => {

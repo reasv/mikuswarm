@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AppConfig } from "../config/index.js";
@@ -1735,32 +1735,30 @@ export class ContextBuilder {
     canSeeImages: boolean,
   ): Promise<ImageBlock[]> {
     if (!canSeeImages) return [];
-    const images = this.selectImageAttachments(trigger);
     const blocks: ImageBlock[] = [];
     const imageOpts = buildInferenceImageOptions(this.config.media?.image);
     const workspaceRoot =
       (this.resolveWorkspaceRoot?.(trigger.timelineKey)) ??
       this.config.workspace?.root_dir ??
       "./workspaces/miku";
-    for (const { eventId, attachment } of images) {
-      if (!attachment.localPath) continue;
-      const absPath = attachment.localPath.startsWith("/")
-        ? attachment.localPath
-        : path.join(workspaceRoot, attachment.localPath);
-      try {
-        const processed = await processImageForInference(absPath, imageOpts);
-        const data = await readFile(processed.path);
-        const mimeType = processed.mimeType;
-        await cleanupProcessedImage(processed);
-        blocks.push({
-          eventId,
-          attachmentId: attachment.id,
-          mediaType: mimeType,
-          dataBase64: data.toString("base64"),
-        });
-      } catch {
-        continue;
+    const absolute = (localPath: string): string =>
+      localPath.startsWith("/") ? localPath : path.join(workspaceRoot, localPath);
+    // Walk the priority tiers; the FIRST tier that yields at least one usable image
+    // wins. A tier counts only through what it actually conditions: its non-image
+    // media (voice notes, videos), candidates without a file on disk, and images
+    // `processImageForInference` cannot decode are skipped, and a tier left with no
+    // block falls through to the next one (ARCHITECTURE.md §7a "Context hydration").
+    // Only the winning tier and the tiers above it are ever conditioned, and a tier
+    // is conditioned whole, exactly as before, so a usable tier costs no more.
+    for (const tier of this.selectImageTiers(trigger)) {
+      for (const { eventId, attachment } of tier) {
+        if (attachment.mediaType !== "image" || !attachment.localPath) continue;
+        const absPath = absolute(attachment.localPath);
+        if (!(await isRegularFile(absPath))) continue;
+        const block = await conditionImageBlock(absPath, imageOpts, eventId, attachment.id);
+        if (block) blocks.push(block);
       }
+      if (blocks.length > 0) break;
     }
 
     // Yotsuba image-block lane (ARCHITECTURE.md §7f, spec §6.5): after the
@@ -1791,24 +1789,10 @@ export class ContextBuilder {
           if (!asset?.local_path) continue;
           // Only image-type assets become image blocks (storyboards for video).
           if (asset.media_type !== "image") continue;
-          const absPath = asset.local_path.startsWith("/")
-            ? asset.local_path
-            : path.join(workspaceRoot, asset.local_path);
-          try {
-            const processed = await processImageForInference(absPath, imageOpts);
-            const data = await readFile(processed.path);
-            const mimeType = processed.mimeType;
-            await cleanupProcessedImage(processed);
-            blocks.push({
-              eventId: asset.event_id,
-              attachmentId: asset.id,
-              mediaType: mimeType,
-              dataBase64: data.toString("base64"),
-            });
-            yotsubaBlocksAdded++;
-          } catch {
-            continue;
-          }
+          const block = await conditionImageBlock(absolute(asset.local_path), imageOpts, asset.event_id, asset.id);
+          if (!block) continue;
+          blocks.push(block);
+          yotsubaBlocksAdded++;
         }
       }
     }
@@ -1816,9 +1800,19 @@ export class ContextBuilder {
     return blocks;
   }
 
-  private selectImageAttachments(
+  /**
+   * The image-block candidates of a trigger, as priority tiers (highest first).
+   * `selectImageBlocks` conditions them tier by tier and stops at the first tier
+   * that yields a block, so a tier holding only unusable media never hides a
+   * lower tier's image. With trigger-group assets on record the tiers are the
+   * asset cascade ({@link applyImagePriorityCascade}); otherwise (a bare event,
+   * e.g. a folded follow-up) the in-memory fallbacks: the trigger's own images,
+   * its quoted message's images, then each grouped member's images. Empty tiers
+   * are omitted. Metadata only: file presence and decoding are checked by the walk.
+   */
+  private selectImageTiers(
     trigger: CanonicalChatEvent,
-  ): Array<{ eventId: string; attachment: AttachmentMeta }> {
+  ): Array<Array<{ eventId: string; attachment: AttachmentMeta }>> {
     // A quote of a deleted message shows the placeholder, so its images never
     // become pixels either: drop the reply media (its attachments, the images
     // its text links, its link previews' images) of members replying to one.
@@ -1831,22 +1825,23 @@ export class ContextBuilder {
       return this.applyImagePriorityCascade(trigger.id, triggerGroupAssets);
     }
 
+    const tiers: Array<Array<{ eventId: string; attachment: AttachmentMeta }>> = [];
     const triggerImages = imageAttachments(trigger).map((attachment) => ({ eventId: trigger.id, attachment }));
-    if (triggerImages.length > 0) return triggerImages;
+    if (triggerImages.length > 0) tiers.push(triggerImages);
 
     const replyImages = (trigger.replyTo?.attachments?.length && !deletedReplyEventIds().has(trigger.id) ? trigger.replyTo.attachments : [])
       .filter((attachment) => attachment.mediaType === "image" && attachment.localPath)
       .map((attachment) => ({ eventId: trigger.replyTo?.externalId ?? trigger.id, attachment }));
-    if (replyImages.length > 0) return replyImages;
+    if (replyImages.length > 0) tiers.push(replyImages);
 
     for (const eventId of trigger.trigger?.groupedEventIds ?? []) {
       if (eventId === trigger.id) continue;
       const event = this.store.getById(eventId);
       const groupedImages = event ? imageAttachments(event).map((attachment) => ({ eventId: event.id, attachment })) : [];
-      if (groupedImages.length > 0) return groupedImages;
+      if (groupedImages.length > 0) tiers.push(groupedImages);
     }
 
-    return [];
+    return tiers;
   }
 
   /** Trigger-group members (the trigger included) whose reply target is a deleted message. */
@@ -1862,7 +1857,7 @@ export class ContextBuilder {
   private applyImagePriorityCascade(
     triggerEventId: string,
     assets: MediaAssetRow[],
-  ): Array<{ eventId: string; attachment: AttachmentMeta }> {
+  ): Array<Array<{ eventId: string; attachment: AttachmentMeta }>> {
     const tiers: Array<{ eventMatch: (a: MediaAssetRow) => boolean; roleMatch: (a: MediaAssetRow) => boolean }> = [
       { eventMatch: (a) => a.event_id === triggerEventId, roleMatch: (a) => a.role === "attachment" },
       { eventMatch: (a) => a.event_id === triggerEventId, roleMatch: (a) => a.role === "reply_attachment" },
@@ -1871,23 +1866,58 @@ export class ContextBuilder {
       { eventMatch: (a) => a.event_id !== triggerEventId, roleMatch: () => true },
     ];
 
+    const result: Array<Array<{ eventId: string; attachment: AttachmentMeta }>> = [];
+    const placed = new Set<string>();
     for (const tier of tiers) {
-      const matched = assets.filter((a) => tier.eventMatch(a) && tier.roleMatch(a));
-      if (matched.length > 0) {
-        return matched.map((a) => ({
+      // Each asset sits in its highest tier only (the last tier matches every role).
+      const matched = assets.filter((a) => !placed.has(a.id) && tier.eventMatch(a) && tier.roleMatch(a));
+      if (matched.length === 0) continue;
+      for (const a of matched) placed.add(a.id);
+      result.push(
+        matched.map((a) => ({
           eventId: a.event_id,
           attachment: mediaAssetToAttachmentMeta(a),
-        }));
-      }
+        })),
+      );
     }
 
-    return [];
+    return result;
   }
 }
 
 /** Media of a member's quoted message (`reply_attachment`, `reply_linked_media`, `reply_preview_media`). */
 function isReplyMediaRole(role: string): boolean {
   return role.startsWith("reply_");
+}
+
+/** Whether `p` names an existing regular file (a cheap stat before decoding it). */
+async function isRegularFile(p: string): Promise<boolean> {
+  try {
+    return (await stat(p)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Condition one image file into an inference-ready {@link ImageBlock}; null when
+ * `processImageForInference` cannot decode it (the caller skips it).
+ */
+async function conditionImageBlock(
+  absPath: string,
+  imageOpts: ReturnType<typeof buildInferenceImageOptions>,
+  eventId: string,
+  attachmentId: string,
+): Promise<ImageBlock | null> {
+  try {
+    const processed = await processImageForInference(absPath, imageOpts);
+    const data = await readFile(processed.path);
+    const mimeType = processed.mimeType;
+    await cleanupProcessedImage(processed);
+    return { eventId, attachmentId, mediaType: mimeType, dataBase64: data.toString("base64") };
+  } catch {
+    return null;
+  }
 }
 
 function imageAttachments(event: CanonicalChatEvent): NonNullable<CanonicalChatEvent["attachments"]> {

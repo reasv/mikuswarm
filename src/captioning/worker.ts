@@ -137,6 +137,8 @@ export class CaptionWorker {
       mimeType: asset.mime_type ?? mimeTypeDefault(modality),
       filename: asset.original_filename ?? path.basename(asset.local_path!),
       context: "pipeline" as const,
+      ref: asset.id,
+      timelineKey: asset.timeline_key ?? null,
     };
     const result = await client.caption(request);
 
@@ -155,6 +157,8 @@ export class CaptionWorker {
             mimeType: converted.mimeType,
             filename: asset.original_filename ?? path.basename(asset.local_path!),
             context: "pipeline" as const,
+            ref: asset.id,
+            timelineKey: asset.timeline_key ?? null,
           };
           const result = await videoClient.caption(request);
           await this.finish(asset, result, (model) => videoClient.caption({ ...request, model }));
@@ -187,6 +191,8 @@ export class CaptionWorker {
         mimeType: "image/jpeg",
         filename: asset.original_filename ?? path.basename(asset.local_path!),
         context: "pipeline" as const,
+        ref: asset.id,
+        timelineKey: asset.timeline_key ?? null,
       };
       const result = await imageClient.caption(request);
       await this.finish(asset, result, (model) => imageClient.caption({ ...request, model }));

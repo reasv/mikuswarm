@@ -21,6 +21,7 @@ import {
   type FetchChainMember,
 } from "../agent/model-fallback.js";
 import { sniffImageMime } from "../media/sniff.js";
+import type { Logger } from "../observability/logger.js";
 import { computeUsageCost, type CostRates, type RawTokenUsage } from "../agent/usage.js";
 
 // ---------------------------------------------------------------------------
@@ -166,6 +167,8 @@ export interface ImageGenToolContext {
   inferenceImageOptions: ImageProcessingOptions;
   /** Optional http(s) proxy applied to the generation POST. */
   httpProxyUrl?: string;
+  /** Fallback logs of the generation call (attempt failures, fallovers). */
+  logger?: Logger;
   /**
    * LLM request scheduler (spec CONCURRENCY-AND-RATE-LIMITING §5.6). Image-gen
    * shares the scarce `default` budget (the gateway routes Gemini and the main
@@ -386,6 +389,8 @@ export function createImageGenTool(context: ImageGenToolContext): AgentTool {
             isModelAvailable: context.isModelAvailable,
             probeBackoffMaxMs: (cfg) => cfg.llm_probe_backoff_max_ms,
             signal: admitCtrl.signal,
+            ...(context.logger ? { logger: context.logger } : {}),
+            ...(context.agentSessionId ? { sessionId: context.agentSessionId } : {}),
           },
           async (member) => {
             billed = member;

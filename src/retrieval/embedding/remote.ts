@@ -149,6 +149,7 @@ export class RemoteEmbeddingProvider implements EmbeddingProvider {
         isModelAvailable: this.options.isModelAvailable,
         probeBackoffMaxMs: (cfg) => cfg.llm_probe_backoff_max_ms,
         signal: stopSignal,
+        ...(this.options.logger ? { logger: this.options.logger } : {}),
       },
       async (member) => {
         const url = `${member.config.endpoint.replace(/\/$/, "")}/embeddings`;

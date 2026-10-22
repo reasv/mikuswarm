@@ -774,8 +774,12 @@ export interface FetchChainMember {
 /** Outcome of one per-member fetch, mapped to the §3 failure taxonomy. */
 export type FetchAttemptOutcome<T> =
   | { ok: true; value: T; status?: number }
-  /** Environmental (5xx/timeout/reset/empty) — feeds the streak, falls over to the next member. */
-  | { ok: false; kind: "environmental"; status?: number; retryAfterMs?: number; error: unknown }
+  /**
+   * Environmental (5xx/timeout/reset/empty) — feeds the streak, falls over to the next member.
+   * `abandoned`: the consumer gave up on a request that had reached the wire (its own
+   * timeout), so the provider may still bill it; recorded on the attempt-failure log.
+   */
+  | { ok: false; kind: "environmental"; status?: number; retryAfterMs?: number; error: unknown; abandoned?: boolean }
   /** Content/fatal (4xx-from-this-request, bad input) — NEVER triggers fallback (§9); rethrown. */
   | { ok: false; kind: "content"; status?: number; error: unknown }
   /**
@@ -797,8 +801,16 @@ export interface RunFetchFallbackOptions {
   /** Per-model probe-backoff cap passthrough (from config). */
   probeBackoffMaxMs?: (config: ModelConfig) => number | undefined;
   signal?: AbortSignal;
+  /**
+   * Fallback logs: `model_fallback_resolved` (a member chosen other than for being
+   * primary), `llm_request_attempt_failed` (each attempt that failed and fell over or
+   * ended the call) and `llm_request_fallover_served` (a member served after earlier
+   * members failed). Absent = silent.
+   */
   logger?: Logger;
   sessionId?: string;
+  /** What the call is for (e.g. a media asset id), carried on the fallback logs. */
+  ref?: string;
   /** Rate-limit gate for the resolution log (high-frequency consumers). */
   rateLimitLog?: () => boolean;
   /**
@@ -872,86 +884,149 @@ export async function runFetchWithFallback<T>(
   // the canaried head is added to `tried`.
   const tried = new Set<string>();
   let lastError: unknown;
-  for (let n = 0; n < members.length; n++) {
-    // Single-member chain → dispatch directly (no health reads), mirroring
-    // buildModelFallback's single-candidate fast path.
-    const { index, reason } =
-      members.length === 1
-        ? { index: 0, reason: "primary" as FallbackReason }
-        : chooseChainMember(members, {
-            scheduler,
-            isModelAvailable: options.isModelAvailable,
-            tried,
-            observedContextTokens: options.observedContextTokens,
-          });
-    const member = members[index]!;
-    // No fresh member left (the resolver fell back to an already-tried head) → stop.
-    if (tried.has(member.logicalId)) break;
-    tried.add(member.logicalId);
-    if (reason !== "primary" && (!options.rateLimitLog || options.rateLimitLog())) {
-      options.logger?.info("model_fallback_resolved", {
-        consumer: options.consumer,
-        sessionId: options.sessionId,
-        chain: members.map((m) => m.logicalId),
-        chosen: member.logicalId,
-        reason,
-      });
-    }
-    const release = scheduler
-      ? await scheduler.acquire({
-          group: member.group,
-          priority: options.priority,
-          modelKey: member.healthKey,
-          probeBackoffMaxMs: options.probeBackoffMaxMs?.(member.config),
-          signal: options.signal,
-          ...(options.share ? { share: options.share } : {}),
-        })
-      : undefined;
-    let outcome: FetchAttemptOutcome<T>;
-    try {
-      outcome = await attempt(member);
-    } catch (error) {
-      // The caller's abort is a NEUTRAL teardown — release and rethrow WITHOUT
-      // feeding noteOutcome (never a model-health signal). Any other throw is
-      // environmental and falls over to the next member.
-      const aborted = error instanceof Error && error.name === "AbortError";
-      if (aborted) {
-        release?.();
-        throw error;
+  const startedAt = Date.now();
+  // Members whose attempt failed (in order), for the served log.
+  const failed: string[] = [];
+  // A failed attempt is logged once the next member is known (`next`: the member
+  // tried next, or null when the call ends), so the line says whether it fell over.
+  let pendingFailure: Record<string, unknown> | undefined;
+  const flushFailure = (next: string | null): void => {
+    if (!pendingFailure) return;
+    options.logger?.warn("llm_request_attempt_failed", { ...pendingFailure, next });
+    pendingFailure = undefined;
+  };
+  const noteFailure = (
+    member: FetchChainMember,
+    attemptNo: number,
+    attemptStartedAt: number,
+    failure: { class: "environmental" | "skip"; status?: number; abandoned?: boolean; error: unknown },
+  ): void => {
+    failed.push(member.logicalId);
+    if (!options.logger) return;
+    const message = failure.error instanceof Error ? failure.error.message : String(failure.error);
+    pendingFailure = {
+      consumer: options.consumer,
+      ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+      ...(options.ref !== undefined ? { ref: options.ref } : {}),
+      member: member.logicalId,
+      model: member.config.id,
+      class: failure.class,
+      status: failure.status ?? null,
+      abandoned: failure.abandoned === true,
+      attempt: attemptNo,
+      elapsedMs: Date.now() - attemptStartedAt,
+      errorMessage: message.slice(0, 300),
+    };
+  };
+  try {
+    for (let n = 0; n < members.length; n++) {
+      // Single-member chain → dispatch directly (no health reads), mirroring
+      // buildModelFallback's single-candidate fast path.
+      const { index, reason } =
+        members.length === 1
+          ? { index: 0, reason: "primary" as FallbackReason }
+          : chooseChainMember(members, {
+              scheduler,
+              isModelAvailable: options.isModelAvailable,
+              tried,
+              observedContextTokens: options.observedContextTokens,
+            });
+      const member = members[index]!;
+      // No fresh member left (the resolver fell back to an already-tried head) → stop.
+      if (tried.has(member.logicalId)) break;
+      tried.add(member.logicalId);
+      flushFailure(member.logicalId);
+      if (reason !== "primary" && (!options.rateLimitLog || options.rateLimitLog())) {
+        options.logger?.info("model_fallback_resolved", {
+          consumer: options.consumer,
+          sessionId: options.sessionId,
+          ...(options.ref !== undefined ? { ref: options.ref } : {}),
+          chain: members.map((m) => m.logicalId),
+          chosen: member.logicalId,
+          reason,
+        });
       }
-      scheduler?.noteOutcome(member.group, member.healthKey, "environmental");
-      release?.();
-      lastError = error;
-      continue;
-    }
-    if (outcome.ok) {
-      scheduler?.noteOutcome(member.group, member.healthKey, undefined, outcome.status);
-      release?.();
-      return outcome.value;
-    }
-    if (outcome.kind === "content") {
-      // Content failures are deterministic on replay and never fall over (§9).
-      scheduler?.noteOutcome(member.group, member.healthKey, "content", outcome.status);
-      release?.();
-      throw outcome.error;
-    }
-    if (outcome.kind === "skip") {
-      // Neutral for both axes (a configuration failure of this member, not a
-      // health or budget signal); move on to the next member.
-      scheduler?.noteOutcome(member.group, member.healthKey, "content", outcome.status);
+      const release = scheduler
+        ? await scheduler.acquire({
+            group: member.group,
+            priority: options.priority,
+            modelKey: member.healthKey,
+            probeBackoffMaxMs: options.probeBackoffMaxMs?.(member.config),
+            signal: options.signal,
+            ...(options.share ? { share: options.share } : {}),
+          })
+        : undefined;
+      let outcome: FetchAttemptOutcome<T>;
+      const attemptStartedAt = Date.now();
+      try {
+        outcome = await attempt(member);
+      } catch (error) {
+        // The caller's abort is a NEUTRAL teardown — release and rethrow WITHOUT
+        // feeding noteOutcome (never a model-health signal). Any other throw is
+        // environmental and falls over to the next member.
+        const aborted = error instanceof Error && error.name === "AbortError";
+        if (aborted) {
+          release?.();
+          throw error;
+        }
+        scheduler?.noteOutcome(member.group, member.healthKey, "environmental");
+        release?.();
+        lastError = error;
+        noteFailure(member, n + 1, attemptStartedAt, { class: "environmental", error });
+        continue;
+      }
+      if (outcome.ok) {
+        scheduler?.noteOutcome(member.group, member.healthKey, undefined, outcome.status);
+        release?.();
+        if (failed.length > 0) {
+          options.logger?.info("llm_request_fallover_served", {
+            consumer: options.consumer,
+            ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+            ...(options.ref !== undefined ? { ref: options.ref } : {}),
+            member: member.logicalId,
+            model: member.config.id,
+            attempt: n + 1,
+            failed: [...failed],
+            elapsedMs: Date.now() - startedAt,
+          });
+        }
+        return outcome.value;
+      }
+      if (outcome.kind === "content") {
+        // Content failures are deterministic on replay and never fall over (§9).
+        scheduler?.noteOutcome(member.group, member.healthKey, "content", outcome.status);
+        release?.();
+        throw outcome.error;
+      }
+      if (outcome.kind === "skip") {
+        // Neutral for both axes (a configuration failure of this member, not a
+        // health or budget signal); move on to the next member.
+        scheduler?.noteOutcome(member.group, member.healthKey, "content", outcome.status);
+        release?.();
+        lastError = outcome.error;
+        noteFailure(member, n + 1, attemptStartedAt, { class: "skip", status: outcome.status, error: outcome.error });
+        continue;
+      }
+      scheduler?.noteOutcome(
+        member.group,
+        member.healthKey,
+        "environmental",
+        outcome.status,
+        outcome.retryAfterMs,
+      );
       release?.();
       lastError = outcome.error;
-      continue;
+      noteFailure(member, n + 1, attemptStartedAt, {
+        class: "environmental",
+        status: outcome.status,
+        abandoned: outcome.abandoned,
+        error: outcome.error,
+      });
     }
-    scheduler?.noteOutcome(
-      member.group,
-      member.healthKey,
-      "environmental",
-      outcome.status,
-      outcome.retryAfterMs,
-    );
-    release?.();
-    lastError = outcome.error;
+  } finally {
+    // The call ended (all members spent, a content failure, an abort): a failure
+    // still pending had no member after it.
+    flushFailure(null);
   }
   throw lastError instanceof Error
     ? lastError

@@ -247,8 +247,9 @@ test("images of a deleted quoted message never become image blocks", async () =>
       created_at: 1_000,
     });
     const select = () =>
-      (builder as unknown as { selectImageAttachments(t: CanonicalChatEvent): Array<{ attachment: { id: string } }> })
-        .selectImageAttachments(trigger)
+      (builder as unknown as { selectImageTiers(t: CanonicalChatEvent): Array<Array<{ attachment: { id: string } }>> })
+        .selectImageTiers(trigger)
+        .flat()
         .map((i) => i.attachment.id);
     assert.deepEqual(select(), ["t:reply:0"], "a live quoted image is a candidate");
     await storage.markTimelineEventDeleted("matrix", "$pic", TK, { at: 1_500 });
@@ -283,8 +284,9 @@ for (const role of ["reply_linked_media", "reply_preview_media"]) {
         created_at: 1_000,
       });
       const select = () =>
-        (builder as unknown as { selectImageAttachments(t: CanonicalChatEvent): Array<{ attachment: { id: string } }> })
-          .selectImageAttachments(trigger)
+        (builder as unknown as { selectImageTiers(t: CanonicalChatEvent): Array<Array<{ attachment: { id: string } }>> })
+          .selectImageTiers(trigger)
+          .flat()
           .map((i) => i.attachment.id);
       assert.deepEqual(select(), ["m2:quoted:0"], "a live quoted message's media is a candidate");
       await storage.markTimelineEventDeleted("matrix", "$pic", TK, { at: 1_500 });

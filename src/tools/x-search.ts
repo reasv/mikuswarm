@@ -22,6 +22,7 @@ import { escapeXml, escapeAttr } from "../context/xml.js";
 import { formatAgentTimestamp } from "../time/index.js";
 import { sniffImageMime } from "../media/sniff.js";
 import type { ToolUsageRecord } from "./image-gen.js";
+import type { Logger } from "../observability/logger.js";
 
 /**
  * `x_search` — Grok-as-subagent X.com search with native hydration & captioning.
@@ -218,6 +219,8 @@ export interface XSearchToolContext {
   downloadSizeLimit: number;
   /** Optional http(s) proxy applied to the Grok POST. */
   httpProxyUrl?: string;
+  /** Fallback logs of the Grok call (attempt failures, fallovers). */
+  logger?: Logger;
   /** Shared Grok-result cache (§9). */
   cache: GrokResultCache;
   /** Ambient agent session (ledger attribution). */
@@ -386,6 +389,8 @@ export function createXSearchTool(context: XSearchToolContext): AgentTool {
               isModelAvailable: context.isModelAvailable,
               probeBackoffMaxMs: (cfg) => cfg.llm_probe_backoff_max_ms,
               signal: agentSignal,
+              ...(context.logger ? { logger: context.logger } : {}),
+              ...(context.agentSessionId ? { sessionId: context.agentSessionId } : {}),
             },
             async (member) => {
               billed = member;

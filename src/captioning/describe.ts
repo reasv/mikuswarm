@@ -87,6 +87,18 @@ export class CaptionContentError extends Error {}
  * fallover); refusal rules for site `caption` may re-run it on another model.
  * Carries the attempt's usage so the refused call is billed.
  */
+/**
+ * The caption call hit its own `timeoutMs` and was abandoned mid-request. The
+ * provider may still finish (and bill) it; the client records the attempt as an
+ * estimated usage row. An environmental failure: the chain falls over.
+ */
+export class CaptionTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`Caption inference timed out after ${timeoutMs}ms`);
+    this.name = "CaptionTimeoutError";
+  }
+}
+
 export class CaptionRefusalError extends CaptionContentError {
   readonly refusal: FetchRefusalSignal;
   constructor(
@@ -215,8 +227,12 @@ export async function describeMedia(options: DescribeMediaOptions): Promise<Desc
       };
 
   const controller = new AbortController();
+  let timedOut = false;
   const timeout = options.timeoutMs
-    ? setTimeout(() => controller.abort(), options.timeoutMs)
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, options.timeoutMs)
     : undefined;
   // Compose the external shutdown signal (#6) with the per-call timeout so a
   // SIGTERM aborts an in-flight caption fetch without waiting the full timeout.
@@ -290,6 +306,12 @@ export async function describeMedia(options: DescribeMediaOptions): Promise<Desc
     if (!text.trim()) throw new CaptionContentError("Caption inference returned empty response");
 
     return { text: text.trim(), model: result.model ?? options.model.id, usage: parseOpenAiUsage(result.usage) };
+  } catch (error) {
+    // Our own deadline (not the shutdown signal) cut the request short.
+    if (timedOut && !options.signal?.aborted && !(error instanceof CaptionContentError)) {
+      throw new CaptionTimeoutError(options.timeoutMs!);
+    }
+    throw error;
   } finally {
     if (timeout) clearTimeout(timeout);
     if (options.signal) options.signal.removeEventListener("abort", onSignal);

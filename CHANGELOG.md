@@ -75,6 +75,19 @@ Unreleased section; it is not part of any release's notes.
   server's egress address (common on VPN and datacenter exits), the `danbooru` tool
   now says so, and that retrying will not help, instead of returning an
   `HTTP 403` error that quoted the challenge page's HTML.
+- **Images shown to the model when the trigger also carries other media**: the
+  image-block cascade now picks the first tier with a usable image. A voice note,
+  a video, a failed download, a missing file or an image that will not decode no
+  longer hides the images further down the cascade, such as the photo of a linked
+  X post or a linked image on the same message.
+- **Caption fallovers are logged**: a caption attempt that fails or times out and
+  falls over to the next model logs `llm_request_attempt_failed` (member, wire
+  model, status, elapsed time, the member tried next), and the member that then
+  serves logs `llm_request_fallover_served`. `image_generate`, `x_search` and
+  remote embeddings log their fallovers the same way. A caption request abandoned
+  at its timeout logs `caption_attempt_abandoned` and is recorded as an estimated
+  `caption` usage row, since the provider may still bill it.
+  `[captioning.image].timeout_ms` is now applied (it was accepted but ignored).
 
 ## [v0.6.0] - 2026-10-22
 
