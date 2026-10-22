@@ -1,4 +1,4 @@
-import type { DecisionEvaluation } from '$lib/schemas';
+import type { DecisionEvaluation, MemoryRetrieval } from '$lib/schemas';
 
 /**
  * Readers for `decision_evaluations` rows (spec SESSION-RECORDS §8). The JSON
@@ -402,6 +402,63 @@ function memoryGroupVerdict(evaluations: readonly DecisionEvaluation[]): string 
 export function fallbackReasonsLabel(s: DecisionGroupSummary): string | null {
 	if (s.fallbackReasons.length === 0) return null;
 	return s.fallbackReasons.map(({ reason, count }) => (count > 1 ? `${reason} ×${count}` : reason)).join(', ');
+}
+
+/** Filter surfaces that run while a session's context is built (its MEMORY card's build). */
+const BUILD_FILTER_SURFACES = new Set(['recency_layer', 'auto_retrieval']);
+
+/** Group key of the `memory` filter rows of one surface that no build owns. */
+export const MEMORY_FILTER_GROUP_PREFIX = 'memory-filter:';
+
+/**
+ * Re-key the `memory` filter rows outside every retrieval build's group, so a
+ * session shows them once instead of one card per memory block (a filter call
+ * without the caller's decision group is a group of its own, one per block): a
+ * build-time row (recency layer, auto-retrieval) joins the session's build
+ * nearest in time, whose MEMORY card holds it; any other row (the memory search
+ * tools, the diary writer, a session without a build) joins one group per
+ * surface. Every other row passes through unchanged.
+ */
+export function foldMemoryFilterRows(
+	evaluations: readonly DecisionEvaluation[],
+	retrievals: readonly Pick<MemoryRetrieval, 'ts' | 'decisionGroup'>[] = []
+): DecisionEvaluation[] {
+	const builds = retrievals.filter(
+		(r): r is { ts: number; decisionGroup: string } => r.decisionGroup !== null
+	);
+	const buildGroups = new Set(builds.map((b) => b.decisionGroup));
+	return evaluations.map((ev) => {
+		if (ev.point !== 'memory' || buildGroups.has(ev.decisionGroup)) return ev;
+		const v = parseMemoryVerdict(ev.verdictJson);
+		if (v?.kind !== 'filter') return ev;
+		if (BUILD_FILTER_SURFACES.has(v.surface) && builds.length > 0) {
+			let nearest = builds[0]!;
+			for (const b of builds) if (Math.abs(b.ts - ev.ts) < Math.abs(nearest.ts - ev.ts)) nearest = b;
+			return { ...ev, decisionGroup: nearest.decisionGroup };
+		}
+		return { ...ev, decisionGroup: `${MEMORY_FILTER_GROUP_PREFIX}${v.surface}` };
+	});
+}
+
+/**
+ * The recency-layer filter rows folded into a build, in one phrase:
+ * "recency layer: 23 blocks, 1 hidden, timeout ×12"; null without any.
+ */
+export function recencyFilterLabel(evaluations: readonly DecisionEvaluation[]): string | null {
+	let blocks = 0;
+	let hidden = 0;
+	const reasons = new Map<string, number>();
+	for (const row of evaluations) {
+		const v = row.point === 'memory' ? parseMemoryVerdict(row.verdictJson) : null;
+		if (v?.kind !== 'filter' || v.surface !== 'recency_layer') continue;
+		blocks += 1;
+		if (v.filters && Object.values(v.filters).some((f) => f.hidden)) hidden += 1;
+		if (row.source !== 'model' && row.reason) reasons.set(row.reason, (reasons.get(row.reason) ?? 0) + 1);
+	}
+	if (blocks === 0) return null;
+	const parts = [`${blocks} ${blocks === 1 ? 'block' : 'blocks'}`, hidden > 0 ? `${hidden} hidden` : 'nothing hidden'];
+	for (const [reason, count] of reasons) parts.push(count > 1 ? `${reason} ×${count}` : reason);
+	return `recency layer: ${parts.join(', ')}`;
 }
 
 /** Group rows by `decisionGroup`, in first-seen (ts) order. */

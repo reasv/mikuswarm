@@ -14,6 +14,7 @@
 	import { formatTokens, formatUsd } from '$lib/format';
 	import { computeCostBudget } from '$lib/cost-budget';
 	import { auditSummary } from '$lib/checks';
+	import { foldMemoryFilterRows } from '$lib/decisions';
 	import type { ToolInvocation } from '$lib/schemas';
 	import { abortSession, resumeSession } from '$lib/api/admin.remote';
 	import { Button } from '$lib/components/ui/button';
@@ -48,10 +49,14 @@
 	const record = sessionRecordQuery(() => activeId, () => session.data);
 	recordRef = record;
 	const decisions = sessionDecisionsQuery(() => activeId, () => session.data);
-	const decisionEvaluations = $derived(decisions.data ? [...decisions.data.evaluations] : []);
 	// Memory retrieval builds (spec MEMORY-RETRIEVAL §9); [] on an older backend.
+	// Declared before the evaluations, which fold the memory filter rows into them.
 	const memory = sessionMemoryRetrievalsQuery(() => activeId, () => session.data);
 	const memoryRetrievals = $derived(memory.data ? [...memory.data.retrievals] : []);
+	// Memory filter rows outside a build's group become one group (not a card per block).
+	const decisionEvaluations = $derived(
+		decisions.data ? foldMemoryFilterRows(decisions.data.evaluations, memoryRetrievals) : []
+	);
 	// Refusal handling (spec REFUSAL-HANDLING §12.1–§12.2): discarded branches,
 	// refusal events, the send contract and check descriptions, from the session
 	// detail; empty on a pre-feature backend.

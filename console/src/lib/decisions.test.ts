@@ -4,12 +4,14 @@ import rows from '$lib/server/api/demo/decision-evaluations.json';
 import { DecisionEvaluation } from '$lib/schemas';
 import {
 	fallbackReasonsLabel,
+	foldMemoryFilterRows,
 	groupDecisions,
 	memoryVerdictLabel,
 	parseAnswers,
 	parseMemoryVerdict,
 	parseRecordsVerdict,
 	parseRoutingVerdict,
+	recencyFilterLabel,
 	routingLabelAnswers,
 	rowTopConfidence,
 	rowVerdictLabel,
@@ -198,5 +200,67 @@ describe('memory rows (spec MEMORY-RETRIEVAL §5, §7)', () => {
 		expect(parseMemoryVerdict('{"citation":"x"}')).toBeNull();
 		expect(rowVerdictLabel(memoryRow('{oops'))).toBeNull();
 		expect(summarizeDecisionGroup([memoryRow('[]')]).verdict).toBe('—');
+	});
+});
+
+describe('memory filter rows outside a build (foldMemoryFilterRows)', () => {
+	const filterRow = (
+		id: number,
+		surface: string,
+		filters: unknown,
+		extra: Partial<DecisionEvaluation> = {}
+	): DecisionEvaluation => ({
+		...routing,
+		id,
+		ts: 5000 + id,
+		point: 'memory',
+		decisionGroup: `own-${id}`,
+		source: filters === null ? 'heuristic' : 'model',
+		reason: filters === null ? 'timeout' : null,
+		verdictJson: JSON.stringify({ citation: `memory/a.md:${id}`, contentHash: `h${id}`, surface, filters }),
+		...extra
+	});
+	const shown = { refusals: { probability: 0.1, hidden: false } };
+	const hidden = { refusals: { probability: 0.9, hidden: true } };
+
+	it('joins build-time rows to the nearest build and the rest to one group per surface', () => {
+		const rows = [
+			filterRow(1, 'recency_layer', shown),
+			filterRow(2, 'recency_layer', hidden),
+			filterRow(3, 'recency_layer', null),
+			filterRow(4, 'search_memory', shown),
+			filterRow(5, 'search_memory', shown),
+			filterRow(6, 'auto_retrieval', shown, { decisionGroup: 'build-b' }),
+			routing
+		];
+		const builds = [
+			{ ts: 1000, decisionGroup: 'build-a' },
+			{ ts: 5002, decisionGroup: 'build-b' },
+			{ ts: 9000, decisionGroup: null }
+		];
+		const folded = foldMemoryFilterRows(rows, builds);
+		expect(folded.map((r) => r.decisionGroup)).toEqual([
+			'build-b',
+			'build-b',
+			'build-b',
+			'memory-filter:search_memory',
+			'memory-filter:search_memory',
+			'build-b',
+			routing.decisionGroup
+		]);
+		expect([...groupDecisions(folded).keys()]).toEqual(['build-b', 'memory-filter:search_memory', routing.decisionGroup]);
+	});
+
+	it('groups every surface on its own when the session has no build', () => {
+		const folded = foldMemoryFilterRows([filterRow(1, 'recency_layer', shown), filterRow(2, 'recency_layer', null)]);
+		expect(new Set(folded.map((r) => r.decisionGroup))).toEqual(new Set(['memory-filter:recency_layer']));
+		expect(summarizeDecisionGroup(folded)).toMatchObject({ verdict: 'nothing hidden', candidates: 2 });
+	});
+
+	it('labels the recency rows a build holds', () => {
+		const rows = [filterRow(1, 'recency_layer', shown), filterRow(2, 'recency_layer', hidden), filterRow(3, 'recency_layer', null), filterRow(4, 'recency_layer', null)];
+		expect(recencyFilterLabel(rows)).toBe('recency layer: 4 blocks, 1 hidden, timeout ×2');
+		expect(recencyFilterLabel([filterRow(1, 'recency_layer', shown)])).toBe('recency layer: 1 block, nothing hidden');
+		expect(recencyFilterLabel([filterRow(1, 'auto_retrieval', shown), routing])).toBeNull();
 	});
 });

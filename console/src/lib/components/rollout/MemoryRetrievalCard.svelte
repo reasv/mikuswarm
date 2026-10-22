@@ -17,6 +17,7 @@
 	} from '$lib/memory-retrieval';
 	import { formatTokens } from '$lib/format';
 	import type { DecisionEvaluation, MemoryRetrieval } from '$lib/schemas';
+	import { recencyFilterLabel } from '$lib/decisions';
 	import DecisionCard from './DecisionCard.svelte';
 
 	// Inline memory retrieval card (spec MEMORY-RETRIEVAL §7.4, §9): one
@@ -41,6 +42,8 @@
 	const groups = $derived(report ? groupReportItems(report.items) : null);
 	const timings = $derived(report ? stageTimings(report) : []);
 	const reason = $derived(report?.reason ?? null);
+	// The recency layer's filter rows folded into this build (foldMemoryFilterRows).
+	const recency = $derived(recencyFilterLabel(evaluations));
 
 	const SOURCE_CLASSES: Record<string, string> = {
 		model: 'bg-sky-500/20 text-sky-700 dark:text-sky-200',
@@ -95,6 +98,13 @@
 		<span class="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground"
 			>{retrievalCountsLabel(retrieval)}</span
 		>
+		{#if recency}
+			<span
+				data-testid="memory-recency-filter"
+				class="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground"
+				title="memory filter verdicts on the recent diary blocks in the context">{recency}</span
+			>
+		{/if}
 		<span class="font-mono text-[10px] text-muted-foreground" title="tokens in the block"
 			>{formatTokens(retrieval.tokens)} tok</span
 		>

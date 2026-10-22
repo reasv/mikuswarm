@@ -5,10 +5,12 @@
 	import {
 		decisionElementId,
 		fallbackReasonsLabel,
+		foldMemoryFilterRows,
 		groupDecisions,
 		summarizeDecisionGroup
 	} from '$lib/decisions';
 	import { sessionQuery } from '$lib/query/sessions';
+	import { sessionMemoryRetrievalsQuery } from '$lib/query/memory';
 	import { sessionRecordQuery, sessionDecisionsQuery } from '$lib/query/session-record';
 	import { agentsQuery } from '$lib/query/agents';
 	import { formatTokens, formatUsd } from '$lib/format';
@@ -35,14 +37,17 @@
 	//   from the transcript by extractRecordsGiven)
 	const sessionRecord = sessionRecordQuery(() => activeId);
 	const decisionsQ = sessionDecisionsQuery(() => activeId);
+	const memoryQ = sessionMemoryRetrievalsQuery(() => activeId);
 	// One entry per decision group with its collapsed summary (verdict, top
 	// confidence, fallback reasons). Records groups name what the transcript shows
 	// was injected; before the transcript has any message that is unknown, and the
-	// summary falls back to the rows' own verdicts.
+	// summary falls back to the rows' own verdicts. Memory filter rows outside a
+	// build's group are folded first (one entry, not one per memory block).
 	const decisionSummaries = $derived.by(() => {
 		const transcript = session.data?.transcript ?? [];
 		const injected = injectedByDecisionGroup(transcript);
-		return [...groupDecisions(decisionsQ.data?.evaluations ?? [])].map(([dg, evs]) => ({
+		const evaluations = foldMemoryFilterRows(decisionsQ.data?.evaluations ?? [], memoryQ.data?.retrievals ?? []);
+		return [...groupDecisions(evaluations)].map(([dg, evs]) => ({
 			dg,
 			summary: summarizeDecisionGroup(evs, transcript.length > 0 ? (injected.get(dg) ?? []) : undefined)
 		}));
