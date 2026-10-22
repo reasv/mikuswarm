@@ -33,7 +33,9 @@ Unreleased section; it is not part of any release's notes.
   `media` parameter is gone and a media send fails with an actionable error
   instead of silently dropping the file. IRC self-echoes are now stored as
   assistant messages and merge with the send, so the bot's own IRC messages are
-  no longer stored twice.
+  no longer stored twice. A schema migration (v35) removes the duplicates already
+  stored (moving their references to the send row) and turns the bot's remaining
+  IRC messages stored as user messages into assistant messages.
 - **Platform-conditional workspace instructions**: workspace prompt files can mark
   passages with `<!-- if KEY -->` … `<!-- else -->` … `<!-- end -->` (keys such as
   `reactions`, `customEmoji`, `attachments`, `voiceMessages`, `html`, `history`),

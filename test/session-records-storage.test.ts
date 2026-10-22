@@ -25,8 +25,8 @@ async function withStorage(fn: (storage: Storage) => Promise<void>): Promise<voi
 
 // ── migration: schema version and table existence ─────────────────────────────
 
-test("migration: LATEST_SCHEMA_VERSION is 34", () => {
-  assert.equal(LATEST_SCHEMA_VERSION, 34);
+test("migration: LATEST_SCHEMA_VERSION is 35", () => {
+  assert.equal(LATEST_SCHEMA_VERSION, 35);
 });
 
 test("migration: session_records table exists in a fresh DB", async () => {

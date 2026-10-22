@@ -6,8 +6,11 @@ this spec stays the design for the rest.
 
 Built (minimal first version):
 
-- §8.2 role fix only: IRC self-echoes are `role: "assistant"` and merge into the
+- §8.2 role fix: IRC self-echoes are `role: "assistant"` and merge into the
   send row through `ingestOwnEcho`.
+- §8.2 migration (schema v35, `cleanupIrcSelfEchoDuplicates`): existing self
+  "user" IRC twins deleted with their references moved to the send row, twinless
+  ones converted to `role = 'assistant'` in place.
 - §8.1: `media` is omitted from `send_message` when `maxAttachmentsPerMessage`
   is 0; IRC `send()` throws instead of dropping attachments.
 - §3.1/§3.2 `MediaHost` interface and the `directory` backend (random names,
@@ -18,8 +21,7 @@ Built (minimal first version):
 
 Still open:
 
-- §8.2 DM self-echo key built from the peer, and the migration cleaning up
-  existing duplicate self "user" rows.
+- §8.2 DM self-echo key built from the peer.
 - §5.3 metadata stripping (`strip_metadata`).
 - §3.2 retention (`retention_days`) and its sweep.
 - §5.4 hosted attachments recorded on the send row, and the enrichment skip of

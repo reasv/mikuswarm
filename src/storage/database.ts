@@ -2678,7 +2678,7 @@ export class Storage {
         // genesis shape, creating any object it lacks; it is idempotent on a DB
         // already at the latest shape. The order is retained so any future
         // stepwise migration would land before SCHEMA's latest-shape DDL.
-        runMigrations(writer, false);
+        runMigrations(writer, false, storage.logger);
         writer.exec(SCHEMA);
       }
       // Seed/heal the materialized pipeline counts from the base tables (one grouped
@@ -12882,7 +12882,7 @@ ${MEMORY_RETRIEVAL_SCHEMA}`;
 // in place (it stays idempotent) and, only if a column/table rename or a data
 // transform on existing rows is needed that `create if not exists` cannot
 // express, bump LATEST_SCHEMA_VERSION and add an ordered step to MIGRATIONS.
-export const LATEST_SCHEMA_VERSION = 34;
+export const LATEST_SCHEMA_VERSION = 35;
 
 /**
  * v1 → v2 (data-only, no DDL): one-off cleanup of duplicated bot self-messages.
@@ -12911,7 +12911,7 @@ export const LATEST_SCHEMA_VERSION = 34;
 function cleanupAssistantEchoDuplicates(db: Database.Database): void {
   db.exec(`
     create temp table dup_pairs as
-      select m.id as matrix_id, min(a.id) as assistant_id
+      select m.id as dup_id, min(a.id) as keep_id
       from timeline_events m
       join timeline_events a
         on a.provider = m.provider
@@ -12922,49 +12922,65 @@ function cleanupAssistantEchoDuplicates(db: Database.Database): void {
         and m.external_id is not null
         and m.role = 'assistant'
       group by m.id;
+  `);
+  remapDuplicateEventLineage(db, "dup_pairs");
+  db.exec(`
+    delete from media_assets where event_id in (select dup_id from dup_pairs);
+    delete from link_previews where event_id in (select dup_id from dup_pairs);
+    delete from reply_contexts where event_id in (select dup_id from dup_pairs);
 
+    delete from timeline_events where id in (select dup_id from dup_pairs);
+
+    drop table dup_pairs;
+  `);
+}
+
+/**
+ * The shared reference remap of the duplicate-row cleanups (v1→v2, v34→v35).
+ * `pairs` names a temp table of `(dup_id, keep_id)`: each duplicate timeline row
+ * and the twin that survives it. Moves every summary-side reference onto the
+ * twin: `summary_events` lineage (the dup's row dropped when the summary already
+ * lists the twin, else remapped), `summaries.latest_event_id`,
+ * `summarization_jobs.input_{start,end}_id` and the `timeline_compaction_state`
+ * cursors. The twin sorts next to the dup (same message, same timeline), so every
+ * cursor stays semantically in place. The tables it touches all exist at v1.
+ */
+function remapDuplicateEventLineage(db: Database.Database, pairs: string): void {
+  db.exec(`
     delete from summary_events
     where exists (
-      select 1 from dup_pairs dp
-      where dp.matrix_id = summary_events.event_id
+      select 1 from ${pairs} dp
+      where dp.dup_id = summary_events.event_id
         and exists (
           select 1 from summary_events se2
           where se2.summary_id = summary_events.summary_id
-            and se2.event_id = dp.assistant_id
+            and se2.event_id = dp.keep_id
         )
     );
     update summary_events
-    set event_id = (select dp.assistant_id from dup_pairs dp where dp.matrix_id = summary_events.event_id)
-    where event_id in (select matrix_id from dup_pairs);
+    set event_id = (select dp.keep_id from ${pairs} dp where dp.dup_id = summary_events.event_id)
+    where event_id in (select dup_id from ${pairs});
 
     update summaries
-    set latest_event_id = (select dp.assistant_id from dup_pairs dp where dp.matrix_id = summaries.latest_event_id)
-    where latest_event_id in (select matrix_id from dup_pairs);
+    set latest_event_id = (select dp.keep_id from ${pairs} dp where dp.dup_id = summaries.latest_event_id)
+    where latest_event_id in (select dup_id from ${pairs});
 
     update summarization_jobs
-    set input_start_id = (select dp.assistant_id from dup_pairs dp where dp.matrix_id = summarization_jobs.input_start_id)
-    where input_start_id in (select matrix_id from dup_pairs);
+    set input_start_id = (select dp.keep_id from ${pairs} dp where dp.dup_id = summarization_jobs.input_start_id)
+    where input_start_id in (select dup_id from ${pairs});
     update summarization_jobs
-    set input_end_id = (select dp.assistant_id from dup_pairs dp where dp.matrix_id = summarization_jobs.input_end_id)
-    where input_end_id in (select matrix_id from dup_pairs);
+    set input_end_id = (select dp.keep_id from ${pairs} dp where dp.dup_id = summarization_jobs.input_end_id)
+    where input_end_id in (select dup_id from ${pairs});
 
     update timeline_compaction_state
-    set compact_start_event_id = (select dp.assistant_id from dup_pairs dp where dp.matrix_id = timeline_compaction_state.compact_start_event_id)
-    where compact_start_event_id in (select matrix_id from dup_pairs);
+    set compact_start_event_id = (select dp.keep_id from ${pairs} dp where dp.dup_id = timeline_compaction_state.compact_start_event_id)
+    where compact_start_event_id in (select dup_id from ${pairs});
     update timeline_compaction_state
-    set rich_start_event_id = (select dp.assistant_id from dup_pairs dp where dp.matrix_id = timeline_compaction_state.rich_start_event_id)
-    where rich_start_event_id in (select matrix_id from dup_pairs);
+    set rich_start_event_id = (select dp.keep_id from ${pairs} dp where dp.dup_id = timeline_compaction_state.rich_start_event_id)
+    where rich_start_event_id in (select dup_id from ${pairs});
     update timeline_compaction_state
-    set context_floor_event_id = (select dp.assistant_id from dup_pairs dp where dp.matrix_id = timeline_compaction_state.context_floor_event_id)
-    where context_floor_event_id in (select matrix_id from dup_pairs);
-
-    delete from media_assets where event_id in (select matrix_id from dup_pairs);
-    delete from link_previews where event_id in (select matrix_id from dup_pairs);
-    delete from reply_contexts where event_id in (select matrix_id from dup_pairs);
-
-    delete from timeline_events where id in (select matrix_id from dup_pairs);
-
-    drop table dup_pairs;
+    set context_floor_event_id = (select dp.keep_id from ${pairs} dp where dp.dup_id = timeline_compaction_state.context_floor_event_id)
+    where context_floor_event_id in (select dup_id from ${pairs});
   `);
 }
 
@@ -13983,11 +13999,170 @@ function addMemoryRetrievalTables(db: Database.Database): void {
   if (exists) db.exec(MEMORY_RETRIEVAL_TIMELINE_INDEX);
 }
 
+/** What {@link cleanupIrcSelfEchoDuplicates} changed, logged by the runner. */
+type IrcSelfEchoCleanupReport = {
+  deleted: number;
+  converted: number;
+  artifactsMoved: number;
+};
+
+/**
+ * v34→v35 (data-only, spec MEDIA-HOSTING §8.2): the IRC normalizer used to store
+ * the echo of the agent's own message as `role = 'user'` (with `sender.isSelf`),
+ * so the echo missed the assistant echo merge and every message the agent sent
+ * on IRC was stored twice: the send row and a self "user" twin with the same
+ * `(provider, external_id, timeline_key)`. The later lines of a multi-line send
+ * have their own external ids and no send row, so they exist only as self
+ * "user" rows. IRC rows only; IRC rows always carry an external id.
+ *
+ * - A self "user" row with an assistant twin is deleted after every reference
+ *   to it moves to the twin: the summary-side references
+ *   ({@link remapDuplicateEventLineage}), `agent_sessions.trigger_event_id`,
+ *   `decision_evaluations.trigger_event_id`, `agent_session_branches.cause_event_id`,
+ *   `session_interjections.event_id`, `session_audits.event_id` (dropped when the
+ *   twin already has that audit), `timeline_events.trigger_group_id` (rows grouped
+ *   under the dup, and the dup's own group when the twin has none) and the
+ *   `backfetch_jobs` event cursors. Its enrichment artifacts move to the twin when
+ *   the twin has none of that kind (media and link previews together, the reply
+ *   context alone) and are deleted otherwise; `chat_index` and `chat_mentions`
+ *   go with the row (FK cascade and the `chat_index_ad` trigger).
+ * - A self "user" row with no twin is converted in place: `role = 'assistant'` in
+ *   the column and in `event_json`, everything else (`sender.isSelf`, no session
+ *   attribution) as an echo-only assistant row is stored today. `chat_index`
+ *   re-projects it in the startup sweep (`role` is in its content signature).
+ *
+ * Idempotent: a second run finds no self "user" IRC rows.
+ */
+function cleanupIrcSelfEchoDuplicates(db: Database.Database): IrcSelfEchoCleanupReport | undefined {
+  if (!hasTimelineEvents(db)) return undefined;
+  const tableExists = (table: string) =>
+    (db.prepare(`select count(*) as n from sqlite_master where type = 'table' and name = ?`).get(table) as { n: number }).n > 0;
+  const selfUser = (alias: string) => `${alias}.provider = 'irc'
+        and ${alias}.external_id is not null
+        and ${alias}.role = 'user'
+        and json_extract(${alias}.event_json, '$.sender.isSelf') = 1`;
+  const count = (sql: string) => (db.prepare(sql).get() as { n: number }).n;
+
+  db.exec(`
+    drop table if exists temp.irc_echo_pairs;
+    create temp table irc_echo_pairs (dup_id text primary key, keep_id text not null);
+    insert into irc_echo_pairs (dup_id, keep_id)
+      select u.id, min(a.id)
+      from timeline_events u
+      join timeline_events a
+        on a.provider = u.provider
+       and a.external_id = u.external_id
+       and a.timeline_key = u.timeline_key
+       and a.role = 'assistant'
+      where ${selfUser("u")}
+      group by u.id;
+  `);
+  const deleted = count(`select count(*) as n from irc_echo_pairs`);
+  let artifactsMoved = 0;
+
+  if (deleted > 0) {
+    remapDuplicateEventLineage(db, "irc_echo_pairs");
+    const remap = (table: string, column: string) => {
+      if (!tableExists(table)) return;
+      db.exec(`
+        update ${table}
+        set ${column} = (select dp.keep_id from irc_echo_pairs dp where dp.dup_id = ${table}.${column})
+        where ${column} in (select dup_id from irc_echo_pairs);
+      `);
+    };
+    remap("agent_sessions", "trigger_event_id");
+    remap("decision_evaluations", "trigger_event_id");
+    remap("agent_session_branches", "cause_event_id");
+    remap("session_interjections", "event_id");
+    remap("backfetch_jobs", "floor_event_id");
+    remap("backfetch_jobs", "oldest_reached_event_id");
+    if (tableExists("session_audits")) {
+      // Unique per (session, audit, event): the twin's own audit wins.
+      db.exec(`
+        update or ignore session_audits
+        set event_id = (select dp.keep_id from irc_echo_pairs dp where dp.dup_id = session_audits.event_id)
+        where event_id in (select dup_id from irc_echo_pairs);
+        delete from session_audits where event_id in (select dup_id from irc_echo_pairs);
+      `);
+    }
+    // Trigger groups name their trigger event's id.
+    db.exec(`
+      update timeline_events
+      set trigger_group_id = (select dp.keep_id from irc_echo_pairs dp where dp.dup_id = timeline_events.trigger_group_id)
+      where trigger_group_id in (select dup_id from irc_echo_pairs);
+      update timeline_events
+      set trigger_group_id = (
+        select d.trigger_group_id from irc_echo_pairs dp join timeline_events d on d.id = dp.dup_id
+        where dp.keep_id = timeline_events.id and d.trigger_group_id is not null
+        order by dp.dup_id limit 1
+      )
+      where trigger_group_id is null
+        and id in (
+          select dp.keep_id from irc_echo_pairs dp join timeline_events d on d.id = dp.dup_id
+          where d.trigger_group_id is not null
+        );
+    `);
+
+    // Enrichment artifacts: the twin's own win; a twin without any takes the dup's.
+    const before = count(
+      `select (select count(*) from media_assets where event_id in (select dup_id from irc_echo_pairs))
+            + (select count(*) from link_previews where event_id in (select dup_id from irc_echo_pairs))
+            + (select count(*) from reply_contexts where event_id in (select dup_id from irc_echo_pairs)) as n`,
+    );
+    db.exec(`
+      drop table if exists temp.irc_echo_media_moves;
+      create temp table irc_echo_media_moves as
+        select dp.dup_id, dp.keep_id from irc_echo_pairs dp
+        where not exists (select 1 from media_assets ma where ma.event_id = dp.keep_id)
+          and not exists (select 1 from link_previews lp where lp.event_id = dp.keep_id);
+      update link_previews
+      set event_id = (select m.keep_id from irc_echo_media_moves m where m.dup_id = link_previews.event_id)
+      where event_id in (select dup_id from irc_echo_media_moves);
+      update media_assets
+      set event_id = (select m.keep_id from irc_echo_media_moves m where m.dup_id = media_assets.event_id)
+      where event_id in (select dup_id from irc_echo_media_moves);
+      drop table irc_echo_media_moves;
+      update or ignore reply_contexts
+      set event_id = (select dp.keep_id from irc_echo_pairs dp where dp.dup_id = reply_contexts.event_id)
+      where event_id in (select dup_id from irc_echo_pairs);
+    `);
+    const left = count(
+      `select (select count(*) from media_assets where event_id in (select dup_id from irc_echo_pairs))
+            + (select count(*) from link_previews where event_id in (select dup_id from irc_echo_pairs))
+            + (select count(*) from reply_contexts where event_id in (select dup_id from irc_echo_pairs)) as n`,
+    );
+    artifactsMoved = before - left;
+    db.exec(`
+      delete from media_assets where event_id in (select dup_id from irc_echo_pairs);
+      delete from link_previews where event_id in (select dup_id from irc_echo_pairs);
+      delete from reply_contexts where event_id in (select dup_id from irc_echo_pairs);
+    `);
+    if (tableExists("chat_mentions")) {
+      db.exec(`delete from chat_mentions where event_id in (select dup_id from irc_echo_pairs);`);
+    }
+    db.exec(`delete from timeline_events where id in (select dup_id from irc_echo_pairs);`);
+  }
+  db.exec(`drop table irc_echo_pairs;`);
+
+  const converted = db
+    .prepare(
+      `update timeline_events
+       set role = 'assistant',
+           event_json = json_replace(event_json, '$.role', 'assistant'),
+           updated_at = ?
+       where ${selfUser("timeline_events")}`,
+    )
+    .run(Date.now()).changes;
+
+  return { deleted, converted, artifactsMoved };
+}
+
 // Ordered migration steps, indexed so the step at index `i` migrates a database
 // at `user_version = i` up to `user_version = i + 1`. Index 0 (v0→v1) is
 // deliberately absent: a v0 stamp only ever belongs to a fresh DB, which SCHEMA
 // builds directly at the latest shape (runMigrations then just stamps LATEST).
-const MIGRATIONS: Array<((db: Database.Database) => void) | undefined> = [
+// A step may return a report of counts; the runner logs it after the commit.
+const MIGRATIONS: Array<((db: Database.Database) => Record<string, number> | void) | undefined> = [
   undefined,
   cleanupAssistantEchoDuplicates,
   repairReplyFallbackOverstrip,
@@ -14019,13 +14194,14 @@ const MIGRATIONS: Array<((db: Database.Database) => void) | undefined> = [
     const columns = db.prepare("PRAGMA table_info(tool_invocations)").all() as Array<{ name: string }>;
     if (columns.length && !columns.some((column) => column.name === "metadata_json")) db.exec("ALTER TABLE tool_invocations ADD COLUMN metadata_json TEXT");
   },                                   // v27→v28 paid service provenance
-  (db) => db.exec(EXA_RESEARCH_SCHEMA),  // v28→v29 durable Exa research
+  (db) => { db.exec(EXA_RESEARCH_SCHEMA); }, // v28→v29 durable Exa research
   addLateInputColumns,                  // v29→v30 late input
   markWipedDeletions,                   // v30→v31 deletion markers on wiped rows
   repairWipedDeletionMarkers,           // v31→v32 bot/webhook false markers out, own rows in
   markSiblingWipedDeletions,            // v32→v33 sibling agents' wiped messages marked
   // ── Memory retrieval (judged retrieval, filters, late interaction) ────────────
   addMemoryRetrievalTables,             // v33→v34 memory retrieval tables
+  cleanupIrcSelfEchoDuplicates,         // v34→v35 IRC self-echo twins out, orphans to assistant
 ];
 
 // PRAGMA user_version-based migration runner. Runs inside open()'s write
@@ -14074,7 +14250,7 @@ export function dmTimelineKeysForPeerIn(
     .map((entry) => entry.key);
 }
 
-function runMigrations(db: Database.Database, isFresh: boolean): void {
+function runMigrations(db: Database.Database, isFresh: boolean, logger?: Logger): void {
   const current = Number((db.pragma("user_version", { simple: true }) as number) ?? 0);
 
   if (current > LATEST_SCHEMA_VERSION) {
@@ -14098,15 +14274,21 @@ function runMigrations(db: Database.Database, isFresh: boolean): void {
 
   // Existing DB below LATEST: apply each ordered step from `current` up to LATEST
   // in one transaction. A step at index i migrates a v(i) DB up to v(i+1).
+  const reports: Array<{ from: number; to: number; report: Record<string, number> }> = [];
   db.transaction(() => {
     for (let version = current; version < LATEST_SCHEMA_VERSION; version++) {
       const step = MIGRATIONS[version];
-      if (step) step(db);
+      const report = step ? step(db) : undefined;
+      if (report) reports.push({ from: version, to: version + 1, report });
     }
     // PRAGMA does not accept bound parameters; LATEST_SCHEMA_VERSION is a
     // compile-time integer constant, so interpolation here is safe.
     db.pragma(`user_version = ${LATEST_SCHEMA_VERSION}`);
   })();
+  for (const { from, to, report } of reports) {
+    logger?.info("storage_migration_step", { from, to, ...report });
+  }
+  logger?.info("storage_schema_migrated", { from: current, to: LATEST_SCHEMA_VERSION });
 }
 
 /**
