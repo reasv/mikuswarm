@@ -1821,22 +1821,21 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
     maxChars: captioningConfig.avatar?.max_chars ?? DEFAULT_AVATAR_CAPTION_MAX_CHARS,
     maxRetries: captioningConfig.max_retries ?? 2,
     // One `caption` ledger row per request, no session; `ref` names the image.
-    recordUsage: budgetHooks.record
-      ? (result, image) =>
-          budgetHooks.record!({
-            class: "caption",
-            modelId: result.model,
-            logicalModelId: result.logicalModelId,
-            provider: result.provider ?? null,
-            timelineKey: null,
-            inputTokens: result.usage?.input ?? null,
-            outputTokens: result.usage?.output ?? null,
-            cacheReadTokens: result.usage?.cacheRead ?? null,
-            images: result.usage?.images ?? null,
-            costUsd: result.cost ?? 0,
-            ref: `avatar_caption:${image.content_hash}`,
-          })
-      : undefined,
+    // `budgetHooks.record` is assigned later in startup, so it is read per call.
+    recordUsage: (result, image) =>
+      budgetHooks.record?.({
+        class: "caption",
+        modelId: result.model,
+        logicalModelId: result.logicalModelId,
+        provider: result.provider ?? null,
+        timelineKey: null,
+        inputTokens: result.usage?.input ?? null,
+        outputTokens: result.usage?.output ?? null,
+        cacheReadTokens: result.usage?.cacheRead ?? null,
+        images: result.usage?.images ?? null,
+        costUsd: result.cost ?? 0,
+        ref: `avatar_caption:${image.content_hash}`,
+      }),
     softRefusal: () => {
       const checks = backgroundChecksRef.current;
       if (!checks || refusalRules.length === 0) return undefined;
