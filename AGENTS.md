@@ -50,6 +50,7 @@ src/
   enrichment/       Post-persistence enrichment worker pool
   fxtwitter/        X.com enrichment via the FxTwitter API: status-URL partition, API client, payload/format helpers shared by the enrichment stage, the x_fetch tool, and x_search citation hydration (see ARCHITECTURE.md §7a)
   captioning/       Caption worker pool (image captioning)
+  avatars/          Avatar caption cache: store (avatar_images/user_avatars + <data_dir>/avatars/), resolution service, ingest tracker, avatar captioner (see ARCHITECTURE.md §6b "Avatar tracking", §7a "Avatar captions")
   summarization/    Hierarchical summarization worker pool + eager-enqueue reconciliation indexer (see ARCHITECTURE.md §9b)
   diary/            Diary memory worker pool: first-person journal (see ARCHITECTURE.md §9c)
   retrieval/        Memory retrieval: reconciliation indexer, chunker, embedding providers (built-in + optional primary index), sqlite-vec store, embed worker, hybrid search; judged auto-retrieval pipeline (auto/), excerpts, participant tags, memory filters (filters/), re-rank provider chains (models/), local ONNX providers in child processes (onnx/), late interaction with the TurboQuant/exact MaxSim scorers (late/) (see ARCHITECTURE.md §9d, §9c)

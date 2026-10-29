@@ -2133,6 +2133,13 @@ const ModalityConfigSchema = StrictObject({
   model: Type.Optional(Type.String({ minLength: 1 })),
 });
 
+// Avatar captions (ARCHITECTURE.md §7a "Avatar captions"): one plain caption per
+// unique avatar image on the image caption model; only the prompt and length differ.
+const AvatarCaptioningSchema = StrictObject({
+  prompt: Type.Optional(Type.String({ minLength: 1 })),
+  max_chars: Type.Optional(Type.Integer({ minimum: 1 })),
+});
+
 const CaptioningSchema = StrictObject({
   // `[models.*]` block name shared by all modalities unless overridden per
   // modality; unset = the `default` model.
@@ -2145,6 +2152,18 @@ const CaptioningSchema = StrictObject({
   image: Type.Optional(ModalityConfigSchema),
   video: Type.Optional(ModalityConfigSchema),
   audio: Type.Optional(ModalityConfigSchema),
+  avatar: Type.Optional(AvatarCaptioningSchema),
+});
+
+// Avatar cache + ingest tracker (ARCHITECTURE.md §6b "Avatar tracking"). All
+// optional; the tracker is off unless `auto_caption = true` (the cache is still
+// filled and read by the avatar and member_info tools).
+const AvatarsSchema = StrictObject({
+  auto_caption: Type.Optional(Type.Boolean()),
+  deny_rooms: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  recheck_interval_ms: Type.Optional(Type.Integer({ minimum: 0 })),
+  member_info_image: Type.Optional(Type.Boolean()),
+  member_info_image_px: Type.Optional(Type.Integer({ minimum: 16, maximum: 2048 })),
 });
 
 const ObservabilityServerSchema = StrictObject({
@@ -2927,6 +2946,7 @@ export const AppConfigSchema = StrictObject({
   fxtwitter: Type.Optional(FxTwitterSchema),
   youtube: Type.Optional(YouTubeSchema),
   captioning: Type.Optional(CaptioningSchema),
+  avatars: Type.Optional(AvatarsSchema),
   summarization: Type.Optional(SummarizationSchema),
   diary: Type.Optional(DiarySchema),
   retrieval: Type.Optional(RetrievalSchema),

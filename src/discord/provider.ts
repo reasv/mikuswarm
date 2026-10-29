@@ -1690,6 +1690,11 @@ function extractMessageData(message: Message, parentChannelId: string | undefine
     // Webhook-authored messages always count as human (bridge puppets relay real users).
     authorBot: message.author.bot || undefined,
     webhookId: message.webhookId ?? undefined,
+    // Avatar key derivation (ARCHITECTURE.md §6b): the author's avatar hash and,
+    // in a guild, the member payload's per-guild avatar (absent payload = unknown).
+    authorAvatar: message.author.avatar,
+    authorDiscriminator: message.author.discriminator,
+    memberAvatar: message.guildId ? (message.member ? message.member.avatar : undefined) : undefined,
   };
 }
 

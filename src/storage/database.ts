@@ -14,6 +14,7 @@ import {
   MODEL_BEHAVIOUR_TABLES_SCHEMA,
 } from "./model-behaviour-schema.js";
 import { SESSION_AUDITS_SCHEMA } from "./session-audits-schema.js";
+import { AVATARS_SCHEMA } from "./avatars-schema.js";
 import {
   MEMORY_RETRIEVAL_SCHEMA,
   MEMORY_RETRIEVAL_TABLES_SCHEMA,
@@ -12874,7 +12875,8 @@ ${REFUSAL_HANDLING_SCHEMA}
 ${MODEL_BEHAVIOUR_SCHEMA}
 ${SESSION_AUDITS_SCHEMA}
 ${EXA_RESEARCH_SCHEMA}
-${MEMORY_RETRIEVAL_SCHEMA}`;
+${MEMORY_RETRIEVAL_SCHEMA}
+${AVATARS_SCHEMA}`;
 
 // SCHEMA above defines the complete current shape with idempotent
 // `create … if not exists` DDL, so a fresh database is built directly at the
@@ -12882,7 +12884,7 @@ ${MEMORY_RETRIEVAL_SCHEMA}`;
 // in place (it stays idempotent) and, only if a column/table rename or a data
 // transform on existing rows is needed that `create if not exists` cannot
 // express, bump LATEST_SCHEMA_VERSION and add an ordered step to MIGRATIONS.
-export const LATEST_SCHEMA_VERSION = 35;
+export const LATEST_SCHEMA_VERSION = 36;
 
 /**
  * v1 → v2 (data-only, no DDL): one-off cleanup of duplicated bot self-messages.
@@ -14202,6 +14204,7 @@ const MIGRATIONS: Array<((db: Database.Database) => Record<string, number> | voi
   // ── Memory retrieval (judged retrieval, filters, late interaction) ────────────
   addMemoryRetrievalTables,             // v33→v34 memory retrieval tables
   cleanupIrcSelfEchoDuplicates,         // v34→v35 IRC self-echo twins out, orphans to assistant
+  (db) => { db.exec(AVATARS_SCHEMA); }, // v35→v36 avatar caption cache (avatar_images, user_avatars)
 ];
 
 // PRAGMA user_version-based migration runner. Runs inside open()'s write

@@ -112,6 +112,11 @@ export class MatrixChannelClient implements ChannelClient {
    * with an output path — it re-resolves (member state is cached locally) and
    * fetches the mxc through the SDK's authenticated-media path.
    */
+  /** Avatar cache scope (ARCHITECTURE.md §6b): per-room member avatars belong to the room. */
+  get avatarScope(): string {
+    return this.#roomId;
+  }
+
   async resolveAvatar(userId: string): Promise<AvatarRef | null | undefined> {
     // Not a Matrix user id (e.g. a display name): "no such user", not a native error.
     if (!/^@[^\s:]+:\S+$/.test(userId.trim())) return undefined;

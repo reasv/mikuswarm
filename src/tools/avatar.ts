@@ -12,7 +12,13 @@
  *     image-capable members of the reply chain, hard-capped at 8);
  *   - `save`: stops after saving;
  *   - `describe`: one caption/VQA request PER distinct image (never a multi-image
- *     request), concurrency 2, one usage-ledger row each.
+ *     request), concurrency 2, one usage-ledger row each. Without a `prompt` the
+ *     plain caption comes from the shared avatar caption cache (ARCHITECTURE.md
+ *     §7a "Avatar captions"): a stored caption is returned as-is, a miss is
+ *     captioned once and stored for everyone.
+ *
+ * Every fetched image is also stored in the shared avatar cache and recorded as
+ * the user's current avatar (§6b), whatever the action.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -29,6 +35,8 @@ import type { InferenceClient } from "../captioning/inference-client.js";
 import type { ToolUsageRecord } from "./image-gen.js";
 import { resolveWorkspacePath, workspaceRelative } from "./workspace.js";
 import { conditionImageForModel, fetchImageUrl } from "./image-input.js";
+import type { AvatarService } from "../avatars/service.js";
+import type { AvatarCaptioner } from "../avatars/captioner.js";
 
 /** Most image blocks one `view` call attaches, whatever the model allows. */
 export const AVATAR_VIEW_HARD_CAP = 8;
@@ -74,6 +82,11 @@ export interface AvatarToolContext {
   agentSessionId?: string | null;
   /** Durable usage-ledger sink; also feeds the per-session cost ceiling. */
   recordToolUsage?: (record: ToolUsageRecord) => void;
+  /**
+   * The shared avatar caption cache (ARCHITECTURE.md §6b, §7a). Present = fetched
+   * images are recorded there, and `describe` without a prompt reads/fills it.
+   */
+  cache?: { service: AvatarService; captioner: AvatarCaptioner };
 }
 
 export type AvatarResultStatus = "ok" | "none" | "not_found" | "error";
@@ -91,6 +104,8 @@ export interface AvatarUserResult {
   /** 1-based `[image k]` tag of the attached block. */
   imageIndex?: number;
   caption?: string;
+  /** The caption came from the shared cache (no request this call). */
+  cached?: boolean;
   error?: string;
 }
 
@@ -256,6 +271,8 @@ export async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (
 
 interface FetchedImage {
   key: string;
+  /** The image's row in the shared avatar cache, when recorded. */
+  contentHash?: string;
   absolute: string;
   relPath: string;
   mimeType: string;
@@ -376,6 +393,14 @@ export function createAvatarTool(context: AvatarToolContext): AgentTool {
           throw new Error(`the avatar is larger than the ${Math.round(maxBytes / 1024 / 1024)} MiB avatar limit`);
         }
         const stored = await storeAvatarBytes(absDir, slug, raw, contentType);
+        let contentHash: string | undefined;
+        if (context.cache) {
+          try {
+            contentHash = (await context.cache.service.ingest(raw, contentType)).content_hash;
+          } catch {
+            /* the cache is best-effort here; the workspace copy is the tool's result */
+          }
+        }
         let width: number | undefined;
         let height: number | undefined;
         try {
@@ -387,6 +412,7 @@ export function createAvatarTool(context: AvatarToolContext): AgentTool {
         }
         return {
           key: ref.key,
+          contentHash,
           absolute: stored.absolute,
           relPath: workspaceRelative(context.workspaceRoot, stored.absolute),
           mimeType: stored.mimeType,
@@ -411,6 +437,26 @@ export function createAvatarTool(context: AvatarToolContext): AgentTool {
       resolved.forEach((r, i) => {
         if ("ref" in r && r.ref) keyOf.set(results[i]!, r.ref.key);
       });
+
+      // Every resolution updates the shared cache's current-avatar rows (§6b).
+      if (context.cache) {
+        const service = context.cache.service;
+        const scope = context.channelClient.avatarScope;
+        await Promise.all(
+          resolved.map(async (r) => {
+            try {
+              if (!("ref" in r) || r.ref === undefined) return;
+              if (r.ref === null) return await service.recordNone(context.provider, scope, r.userId);
+              const img = fetched.get(r.ref.key);
+              if (img && !("error" in img) && img.contentHash) {
+                await service.recordUser(context.provider, scope, r.ref, img.contentHash);
+              }
+            } catch {
+              /* best-effort */
+            }
+          }),
+        );
+      }
       const okKeys = [...new Set(results.filter((r) => r.status === "ok").map((r) => keyOf.get(r)!))];
 
       const viewLimit = avatarViewLimit(context.resolveMaxImages?.());
@@ -450,12 +496,55 @@ export function createAvatarTool(context: AvatarToolContext): AgentTool {
       } else if (action === "describe") {
         // 4b. One caption request per DISTINCT image, concurrency 2.
         const client = context.captionClient;
-        const prompt = args.prompt?.trim() || context.defaultPrompt || "Describe this profile picture.";
-        const captions = new Map<string, { caption?: string; error?: string }>();
-        if (!client) {
-          for (const key of okKeys) captions.set(key, { error: "no image caption model is configured, so describe is unavailable (use view or save)" });
+        const userPrompt = args.prompt?.trim();
+        const prompt = userPrompt || context.defaultPrompt || "Describe this profile picture.";
+        const captions = new Map<string, { caption?: string; cached?: boolean; error?: string }>();
+        const cache = context.cache;
+        // No prompt: the plain caption from the shared cache (one per unique image,
+        // stored; a miss is captioned now on the cache's client and billed here).
+        const fromCache = (key: string) => {
+          const img = fetched.get(key) as FetchedImage;
+          return !userPrompt && cache?.captioner.available && img.contentHash ? img.contentHash : undefined;
+        };
+        // Distinct keys can hold the same bytes (one content hash): one lookup each.
+        const keysByHash = new Map<string, string[]>();
+        for (const key of okKeys) {
+          const hash = fromCache(key);
+          if (hash !== undefined) keysByHash.set(hash, [...(keysByHash.get(hash) ?? []), key]);
+        }
+        await mapBounded([...keysByHash.entries()], AVATAR_DESCRIBE_CONCURRENCY, async ([hash, keys]) => {
+          const img = fetched.get(keys[0]!) as FetchedImage;
+          try {
+            const out = await cache!.captioner.describe(hash, (result) => {
+              if (!result.usage || !context.recordToolUsage) return;
+              try {
+                context.recordToolUsage({
+                  agentSessionId: context.agentSessionId ?? null,
+                  toolName: "avatar",
+                  toolCallId,
+                  modelId: result.model,
+                  logicalModelId: result.logicalModelId,
+                  provider: result.provider,
+                  usage: result.usage,
+                  cost: result.cost ?? 0,
+                  ref: `caption:${img.relPath}`,
+                });
+              } catch {
+                /* ledger is observability — never fail the tool */
+              }
+            });
+            for (const key of keys) captions.set(key, { caption: out.caption, cached: out.cached });
+          } catch (error) {
+            for (const key of keys) captions.set(key, { error: `caption failed: ${errorMessage(error)}` });
+          }
+        });
+        const directKeys = okKeys.filter((key) => fromCache(key) === undefined);
+        if (directKeys.length === 0) {
+          /* every image came from the cache */
+        } else if (!client) {
+          for (const key of directKeys) captions.set(key, { error: "no image caption model is configured, so describe is unavailable (use view or save)" });
         } else {
-          await mapBounded(okKeys, AVATAR_DESCRIBE_CONCURRENCY, async (key) => {
+          await mapBounded(directKeys, AVATAR_DESCRIBE_CONCURRENCY, async (key) => {
             const img = fetched.get(key) as FetchedImage;
             try {
               const result = await client.caption({
@@ -492,8 +581,10 @@ export function createAvatarTool(context: AvatarToolContext): AgentTool {
         for (const r of results) {
           if (r.status !== "ok") continue;
           const c = captions.get(keyOf.get(r)!);
-          if (c?.caption !== undefined) r.caption = c.caption;
-          else if (c?.error) r.error = c.error;
+          if (c?.caption !== undefined) {
+            r.caption = c.caption;
+            if (c.cached) r.cached = true;
+          } else if (c?.error) r.error = c.error;
         }
       }
 
@@ -530,7 +621,7 @@ export function createAvatarTool(context: AvatarToolContext): AgentTool {
           else if (r.error) line += ` — ${r.error}`;
           else line += ` — saved, not attached (this model takes at most ${viewLimit} images per request)`;
         } else if (action === "describe") {
-          if (r.caption !== undefined) line += `\n   ${r.caption.replace(/\n/g, "\n   ")}`;
+          if (r.caption !== undefined) line += `${r.cached ? " (cached)" : ""}\n   ${r.caption.replace(/\n/g, "\n   ")}`;
           else if (r.error) line += ` — ${r.error}`;
         }
         lines.push(line);

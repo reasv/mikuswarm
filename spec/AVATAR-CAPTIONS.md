@@ -1,10 +1,11 @@
 # Avatar captions: cached, automatic, shown in member_info
 
-**Status**: PROPOSED. Builds on spec/USER-AVATARS.md (implemented: the `avatar`
-tool, ARCHITECTURE.md §10 "Avatar tool"). Target homes once implemented:
-ARCHITECTURE.md §6 (schema + migration), §6b (avatar tracking next to the identity
-store), §7 caption worker pool ("Avatar captions"), §10 "Avatar tool" and
-"Chat tools" (`member_info`).
+**Status**: IMPLEMENTED — superseded by ARCHITECTURE.md §6b "Avatar tracking"
+(tables, resolution, ingest tracker), §7a "Avatar captions", §10 "Avatar tool" and
+"Chat tools" (`member_info`), the §4 config shape (`[avatars]`, `[captioning.avatar]`)
+and the v35→v36 entry of the migration list; retained for review. Builds on
+spec/USER-AVATARS.md. Deviations from this text are recorded in the
+"Implementation notes" section at the end.
 
 ## 1. Goals
 
@@ -188,3 +189,62 @@ throttle; content-hash dedup (two users, one caption row); key change clears
 `avatar` describe cached vs miss (stores result) vs prompt (not cached);
 `member_info` text variants, image attach gated on vision and config, `avatar:false`,
 fetch failure degrades.
+
+## Implementation notes (deviations)
+
+- **Ledger "consumer"**: `usage_events` has no consumer column. A pool avatar caption
+  is a `class = 'caption'` row with no session and no timeline whose `ref` is
+  `avatar_caption:<content hash>`; the caption request's own `ref` (fallback logs) is
+  `avatar:<hash>`. The tool's on-demand caption is billed like other tool captions
+  (`recordToolUsage`, `toolName: "avatar"`).
+- **`local_path`** is the file name relative to `<data_dir>/avatars/`
+  (`<hash>.<ext>`), not a path carrying the data dir, so moving the data dir keeps the
+  rows valid.
+- **`ChannelClient.avatarScope`** (new, optional): the tracker and `member_info`
+  must know the channel scope before resolving, to read the stored row. Discord: the
+  guild id (undefined in DMs); Matrix: the room id.
+- **Scope bookkeeping**: a resolution whose source is global (`profile`, `global`,
+  `default`, or no avatar) also deletes the user's row for the channel scope it was
+  resolved from, so a removed per-room / per-guild avatar stops being "current". A
+  failed resolve (not a failed download) keeps the stored avatar and only stamps
+  `checked_at` + `last_error`.
+- **Tracker gates**: edits are skipped too. "Not backfetch" is enforced structurally
+  (backfetched history is inserted by the backfetch coordinators and never reaches
+  `handleInbound`) and explicitly by checking the stored row's
+  `timeline_events.is_backfetch`. Because the hook sits next to the identity upsert,
+  messages in inactive timelines (§7b activation gate) are not tracked, like the
+  identity upsert.
+- **Discord `avatarKey`** is derived only when the payload decides it: it needs the
+  author's avatar hash and, in a guild, the member payload (`message.member`);
+  webhooks and guild messages without a member payload carry none and fall back to
+  the `recheck_interval_ms` path. `DiscordMessageData` gains `authorAvatar`,
+  `authorDiscriminator`, `memberAvatar`; the derivation (`discordAvatarRef`) moved to
+  `src/discord/avatar.ts` and is re-exported from the channel client. The key is
+  stored in `event_json` with the rest of `SenderInfo`.
+- **On a detected change** the tracker re-resolves through `resolveAvatar` (one REST
+  call per actual change on Discord) instead of building a ref from the event's key,
+  so the tracker, `member_info` and the tool share one resolution path.
+- **`member_info` text**: when the avatar section is shown, the raw reference line is
+  `Avatar URL: <ref> (avatar tool: view, save or describe it)` (the caption line owns
+  `Avatar:`); `avatar: false` and providers without the cache keep the old single
+  `Avatar: <ref> (avatar tool: …)` line. Extra variants: `Avatar: set, could not fetch
+  it (<reason>)` (download/resolve failure), `Avatar: set, no caption (captioning
+  failed)`, `Avatar: unknown` (the provider could not resolve the user). The date is
+  the agent-timezone date (`agentDateStamp`). An attached image adds `(avatar image
+  attached)`; a failed attach adds `(avatar image not attached: <reason>)`. The image is
+  attached when the session's per-request image limit is unset or at least 1.
+- **`avatar` describe without a prompt** looks up each distinct content hash once
+  (two users or two keys with the same bytes share one request) and marks a caption
+  `(cached)` whenever this call made no request for it (including one it waited on
+  while the pool captioned it). A `failed` row is re-captioned on demand.
+- **Refusals**: besides the client's hard-refusal routing (site `caption`), a soft
+  `[[refusal_fallback]]` rule judges avatar captions before they are stored (agent
+  null, timeline null), and the observe-only output checks see each stored caption,
+  as for media captions.
+- **Animated avatars** are captioned from their first frame (image processing), never
+  converted to video: one image per request.
+- **Pipeline monitor**: avatar rows publish no activity events and have no counts
+  (console UI was a non-goal).
+- **Config bounds**: `member_info_image_px` 16–2048, `recheck_interval_ms` ≥ 0,
+  `[captioning.avatar].max_chars` ≥ 1.
+

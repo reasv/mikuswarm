@@ -228,6 +228,10 @@ import { resolveYotsubaConfig, parseYotsubaPreviewPayload, type ResolvedYotsubaC
 import { YotsubaClient } from "./yotsuba/client.js";
 import { planYotsubaUpgrade } from "./yotsuba/upgrade.js";
 import { CaptionWorkerPool, InferenceClient, type MediaModality } from "./captioning/index.js";
+import { AvatarStore } from "./avatars/store.js";
+import { AvatarService } from "./avatars/service.js";
+import { AvatarCaptioner, DEFAULT_AVATAR_CAPTION_MAX_CHARS, DEFAULT_AVATAR_CAPTION_PROMPT } from "./avatars/captioner.js";
+import { AvatarTracker, DEFAULT_AVATAR_RECHECK_INTERVAL_MS } from "./avatars/tracker.js";
 import {
   abandonedAttemptUsageEvent,
   type AbandonedCaptionAttempt,
@@ -1795,6 +1799,76 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
   // Output checks of internal jobs (spec REFUSAL-HANDLING §5.2.3–4), bound once
   // the decision engine exists (below); the caption pool reads it per caption.
   const backgroundChecksRef: { current?: BackgroundChecks } = {};
+
+  // Avatar caption cache (ARCHITECTURE.md §6b "Avatar tracking", §7a "Avatar
+  // captions"): one shared, agent-independent image directory next to the media
+  // cache; one plain caption per unique image on the GLOBAL image caption client.
+  const avatarsConfig = config.avatars ?? {};
+  const avatarRecheckIntervalMs = avatarsConfig.recheck_interval_ms ?? DEFAULT_AVATAR_RECHECK_INTERVAL_MS;
+  const avatarStore = new AvatarStore(storage, path.resolve(config.app.data_dir, "avatars"));
+  const avatarService = new AvatarService({
+    store: avatarStore,
+    fetchClient,
+    maxBytes: downloadSizeLimit,
+    // Wake the caption pool for a new pending image (declared below; called later).
+    onNewImage: () => captionPool.notifyNewWork(),
+    logger: logger.child("avatars"),
+  });
+  const avatarCaptioner = new AvatarCaptioner({
+    store: avatarStore,
+    client: captionClients.get("image"),
+    prompt: captioningConfig.avatar?.prompt ?? DEFAULT_AVATAR_CAPTION_PROMPT,
+    maxChars: captioningConfig.avatar?.max_chars ?? DEFAULT_AVATAR_CAPTION_MAX_CHARS,
+    maxRetries: captioningConfig.max_retries ?? 2,
+    // One `caption` ledger row per request, no session; `ref` names the image.
+    recordUsage: budgetHooks.record
+      ? (result, image) =>
+          budgetHooks.record!({
+            class: "caption",
+            modelId: result.model,
+            logicalModelId: result.logicalModelId,
+            provider: result.provider ?? null,
+            timelineKey: null,
+            inputTokens: result.usage?.input ?? null,
+            outputTokens: result.usage?.output ?? null,
+            cacheReadTokens: result.usage?.cacheRead ?? null,
+            images: result.usage?.images ?? null,
+            costUsd: result.cost ?? 0,
+            ref: `avatar_caption:${image.content_hash}`,
+          })
+      : undefined,
+    softRefusal: () => {
+      const checks = backgroundChecksRef.current;
+      if (!checks || refusalRules.length === 0) return undefined;
+      const redo = new JobSoftRefusalRedo({
+        checks,
+        rules: refusalRules,
+        site: "caption",
+        agent: null,
+        usable: (model) => config.models[model]?.input_modalities.includes("image") ?? false,
+        chainOf: (model) => {
+          try {
+            return resolveModelChain(model, config.models).map((m) => m.logicalId);
+          } catch {
+            return [model];
+          }
+        },
+        logger: logger.child("checks"),
+      });
+      return redo.active ? redo : undefined;
+    },
+    onCaptioned: (result) =>
+      void backgroundChecksRef.current?.artifact({
+        site: "caption",
+        kind: "caption",
+        text: result.caption,
+        timelineKey: null,
+        servedModel: result.logicalModelId,
+        wireModel: result.model,
+      }),
+    logger: logger.child("avatars"),
+  });
+
   const captionPool = new CaptionWorkerPool({
     storage,
     clients: captionClients,
@@ -1879,6 +1953,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
         servedModel: result.logicalModelId,
         wireModel: result.model,
       }),
+    avatars: avatarCaptioner,
     logger,
   });
 
@@ -3122,6 +3197,24 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
   validateVisibilityChannels(visibilityCfg);
   const visibilityResolver = new ChannelVisibilityResolver(visibilityCfg, logger.child("visibility"));
 
+  // Automatic avatar tracking (ARCHITECTURE.md §6b): live user messages in every
+  // room except visibility-isolated ones and [avatars].deny_rooms; inert unless
+  // [avatars].auto_caption = true.
+  const avatarTracker = new AvatarTracker({
+    config: {
+      autoCaption: avatarsConfig.auto_caption ?? false,
+      denyRooms: avatarsConfig.deny_rooms ?? [],
+      recheckIntervalMs: avatarRecheckIntervalMs,
+    },
+    service: avatarService,
+    visibilityMode: (timelineKey) => visibilityResolver.modeFor(timelineKey),
+    providerHasAvatars: (providerId) => providers.get(providerId)?.capabilities.avatars === true,
+    isBackfetch: (eventId) => storage.isBackfetchEvent(eventId),
+    channelClientFor: (inbound) =>
+      inbound.outboundTarget ? providers.get(inbound.provider)?.channelClient(inbound.outboundTarget) : undefined,
+    logger: logger.child("avatars"),
+  });
+
   const diaryPool = diaryEnabled
     ? new DiaryWorkerPool({
         storage,
@@ -3556,6 +3649,11 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
           }),
         );
     }
+
+    // Avatar tracking (ARCHITECTURE.md §6b): fire-and-forget, never blocks routing;
+    // gated inside (auto_caption, live user message, not self/webhook, not isolated,
+    // not deny_rooms, provider has avatars).
+    avatarTracker.onInbound(inbound);
 
     // M1 (dm_peers): record the non-self peer on every inbound DM event so the
     // proactive scheduler can identify the peer without scanning message history
@@ -6991,7 +7089,27 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
       // check their own capability flag.
       ...(channelClient ? [
         createChannelInfoTool({ channelClient, terminology, channelClientFor }),
-        createMemberInfoTool({ channelClient, terminology }),
+        createMemberInfoTool({
+          channelClient,
+          terminology,
+          // Current avatar caption + a small image block (ARCHITECTURE.md §10
+          // "Chat tools"), from the shared avatar cache; providers with avatars only.
+          ...(caps.avatars && channelClient.resolveAvatar
+            ? {
+                avatar: {
+                  provider: target.provider,
+                  service: avatarService,
+                  recheckIntervalMs: avatarRecheckIntervalMs,
+                  modelHasVision: replyModelSeesImages,
+                  attachImage: avatarsConfig.member_info_image ?? true,
+                  imagePx: avatarsConfig.member_info_image_px ?? 256,
+                  resolveMaxImages: () => factory.resolveSessionMaxImages(sessionType, inbound.timelineKey, sessionId),
+                  maxImageBytes: resolveReadImageMaxBytes(config, replyModelConfig.image_input_bytes),
+                  inferenceImageOptions,
+                },
+              }
+            : {}),
+        }),
         ...(caps.reactions ? [
           createEmojiListTool({ channelClient, terminology, channelClientFor, customEmojiScoped: caps.customEmojiScoped }),
           createReactTool({ channelClient, terminology, reactionKinds: caps.reactionKinds }),
@@ -7225,6 +7343,8 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
               defaultPrompt: defaultPrompts.get("image"),
               agentSessionId: sessionId,
               recordToolUsage,
+              // Shared avatar caption cache (ARCHITECTURE.md §6b, §7a).
+              cache: { service: avatarService, captioner: avatarCaptioner },
             }),
           ]
         : []),

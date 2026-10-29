@@ -20,6 +20,13 @@ requires_any_tools: [avatar]
   `read_image`, `find_source` and `send_message`.
 - `action: "describe"` (or just pass `prompt`): one caption/question request per
   avatar, answered separately. Default when your model cannot see images.
+  Without a `prompt` it returns the stored plain caption, shared by everyone
+  with that picture: cached and cheap (marked "(cached)"; a new picture is
+  captioned once). A `prompt` costs one request per avatar and is never cached.
+
+`member_info(user_id: "<id>")` already shows a person's current avatar caption
+(and, when you can see images, a small copy of the picture), so a quick "what's
+their pfp?" often needs nothing more.
 
 `users` takes exact user ids, one or a list (up to 50 per call). Omit it for
 the person you are answering ("what's my pfp?" is `avatar()`). Ids are the

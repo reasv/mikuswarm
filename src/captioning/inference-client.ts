@@ -191,6 +191,8 @@ export interface CaptionRequest {
   mimeType: string;
   filename: string;
   prompt?: string;
+  /** Per-request caption length limit (the avatar caption's `max_chars`); default the client's. */
+  maxChars?: number;
   startTime?: number;
   context?: "tool" | "pipeline";
   /**
@@ -392,7 +394,7 @@ export class InferenceClient {
             mimeType,
             prompt,
             model: toCaptionModelConfig(member.config),
-            maxChars: this.options.maxChars,
+            maxChars: request.maxChars ?? this.options.maxChars,
             maxTokens: this.options.maxTokens,
             timeoutMs: this.options.timeoutMs,
             signal: this.stopController.signal,

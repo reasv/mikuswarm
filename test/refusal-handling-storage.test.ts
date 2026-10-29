@@ -83,8 +83,8 @@ function downgradeToV24(storage: Storage): Promise<void> {
   });
 }
 
-test("schema: LATEST_SCHEMA_VERSION is 35 (v25 refusals, v26 behaviour, v27 audits, v28 metadata, v29 research, v30 late input, v31 deletion markers, v32 marker repair, v33 sibling markers, v34 memory retrieval, v35 IRC self-echo cleanup)", () => {
-  assert.equal(LATEST_SCHEMA_VERSION, 35);
+test("schema: LATEST_SCHEMA_VERSION is 36 (v25 refusals, v26 behaviour, v27 audits, v28 metadata, v29 research, v30 late input, v31 deletion markers, v32 marker repair, v33 sibling markers, v34 memory retrieval, v35 IRC self-echo cleanup, v36 avatar caption cache)", () => {
+  assert.equal(LATEST_SCHEMA_VERSION, 36);
 });
 
 test("migration: a v24 database migrates to the fresh-DB shape, rows kept", async () => {

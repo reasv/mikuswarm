@@ -20,6 +20,7 @@ import type {
   TriggerInfo,
 } from "../types.js";
 import { buildTimelineKey } from "../storage/timeline-key.js";
+import { discordAvatarRef } from "./avatar.js";
 
 // ── Raw data shapes ─────────────────────────────────────────────────────────
 
@@ -159,6 +160,35 @@ export interface DiscordMessageData {
    * they relay real humans through bridges (spec §9). Absent when not a webhook message.
    */
   webhookId?: string;
+  /**
+   * The author's user avatar hash (`author.avatar`; null = none set). Undefined =
+   * unknown (no avatar key is derived then).
+   */
+  authorAvatar?: string | null;
+  /** The author's legacy discriminator (`"0"` for migrated usernames); picks the default avatar. */
+  authorDiscriminator?: string;
+  /**
+   * The guild member payload's per-guild avatar hash, when the message carried a
+   * member payload (guild messages from real users). `null` = no per-guild avatar.
+   * Undefined in a guild = no member payload, so no avatar key is derived.
+   */
+  memberAvatar?: string | null;
+}
+
+/**
+ * The sender's avatar key (ARCHITECTURE.md §6b): the CDN URL
+ * `DiscordChannelClient.resolveAvatar` returns for this author in this channel,
+ * derived from the gateway payload by the same function (`discordAvatarRef`).
+ * Undefined when the payload cannot decide it (webhooks, unknown user avatar, a
+ * guild message without a member payload).
+ */
+export function discordSenderAvatarKey(msg: DiscordMessageData): string | undefined {
+  if (msg.webhookId || msg.authorAvatar === undefined) return undefined;
+  if (msg.guildId && msg.memberAvatar === undefined) return undefined;
+  return discordAvatarRef(
+    { id: msg.authorId, username: msg.authorUsername, discriminator: msg.authorDiscriminator, avatar: msg.authorAvatar },
+    msg.guildId ? { guildId: msg.guildId, member: { avatar: msg.memberAvatar } } : {},
+  ).key;
 }
 
 /** Context passed alongside each message for normalisation decisions. */
@@ -481,6 +511,8 @@ export function normalizeDiscordMessage(
   // Record custom emoji observed in the message content for the catalog
   const emojiObservations = extractEmojiObservations(msg.content);
 
+  const avatarKey = isSelf ? undefined : discordSenderAvatarKey(msg);
+
   const canonical: CanonicalChatEvent = {
     id: eventId,
     externalId: msg.id,
@@ -496,6 +528,8 @@ export function normalizeDiscordMessage(
       // columns for chain counting (spec MULTI-AGENT-SUPPORT §9).
       isBot: msg.authorBot || undefined,
       isWebhook: msg.webhookId ? true : undefined,
+      // Avatar change detection without a request (ARCHITECTURE.md §6b).
+      ...(avatarKey !== undefined ? { avatarKey } : {}),
     },
     body,
     timestamp: msg.timestamp,

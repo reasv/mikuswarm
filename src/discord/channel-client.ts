@@ -46,6 +46,7 @@ import type {
 } from "../types.js";
 import type { EmojiCatalog } from "./emoji-catalog.js";
 import { DiscordHistoryClient } from "./history-client.js";
+import { discordAvatarRef, type RawGuildMember, type RawUser } from "./avatar.js";
 
 // ── Raw Discord REST types ─────────────────────────────────────────────────────
 
@@ -62,62 +63,8 @@ interface RawPinnedMessage {
   timestamp: string;
 }
 
-interface RawUser {
-  id: string;
-  username: string;
-  global_name?: string | null;
-  discriminator?: string;
-  avatar?: string | null;
-}
-
-interface RawGuildMember {
-  user?: RawUser;
-  nick?: string | null;
-  avatar?: string | null;
-}
-
-// ── Avatar URL derivation (ARCHITECTURE.md §10 "Avatar tool") ─────────────────
-
-const DISCORD_CDN = "https://cdn.discordapp.com";
-const DISCORD_AVATAR_SIZE = 512;
-
-/**
- * Derive a Discord avatar ref from a user (and optional guild member) payload.
- * Order: per-guild member avatar (`server`) → user avatar (`global`) → the default
- * embed avatar (`default`). `.png` is requested even for animated (`a_…`) hashes —
- * the CDN serves the first frame, which is what an image model can use anyway.
- * Default index: `(id >> 22) % 6` for migrated usernames (discriminator `"0"` or
- * absent), else `discriminator % 5`.
- */
-export function discordAvatarRef(
-  user: RawUser,
-  opts: { guildId?: string; member?: RawGuildMember } = {},
-): AvatarRef {
-  const displayName = opts.member?.nick ?? user.global_name ?? user.username;
-  const base = { userId: user.id, displayName: displayName ?? undefined };
-  if (opts.guildId && opts.member?.avatar) {
-    const url = `${DISCORD_CDN}/guilds/${opts.guildId}/users/${user.id}/avatars/${opts.member.avatar}.png?size=${DISCORD_AVATAR_SIZE}`;
-    return { ...base, source: "server", key: url, url };
-  }
-  if (user.avatar) {
-    const url = `${DISCORD_CDN}/avatars/${user.id}/${user.avatar}.png?size=${DISCORD_AVATAR_SIZE}`;
-    return { ...base, source: "global", key: url, url };
-  }
-  const url = `${DISCORD_CDN}/embed/avatars/${discordDefaultAvatarIndex(user.id, user.discriminator)}.png`;
-  return { ...base, source: "default", key: url, url };
-}
-
-/** Index of a user's default embed avatar (see {@link discordAvatarRef}). */
-export function discordDefaultAvatarIndex(userId: string, discriminator?: string): number {
-  if (discriminator && discriminator !== "0" && /^\d+$/.test(discriminator)) {
-    return Number(discriminator) % 5;
-  }
-  try {
-    return Number((BigInt(userId) >> 22n) % 6n);
-  } catch {
-    return 0;
-  }
-}
+// Avatar URL derivation lives in ./avatar.ts (shared with the normalizer).
+export { discordAvatarRef, discordDefaultAvatarIndex } from "./avatar.js";
 
 function discordHttpStatus(err: unknown): number | undefined {
   const status = (err as { status?: unknown } | null)?.status;
@@ -297,6 +244,11 @@ export class DiscordChannelClient implements ChannelClient {
    * returned ref carries a public CDN URL that the tool fetches through the session
    * FetchClient. Never `null`: users without an avatar get the default embed image.
    */
+  /** Avatar cache scope (ARCHITECTURE.md §6b): the guild; undefined in DMs. */
+  get avatarScope(): string | undefined {
+    return this.guildId;
+  }
+
   async resolveAvatar(userId: string): Promise<AvatarRef | null | undefined> {
     const id = userId.trim();
     if (!/^\d{1,25}$/.test(id)) return undefined;

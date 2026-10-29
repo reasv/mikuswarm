@@ -51,6 +51,14 @@ export interface SenderInfo {
    * Stored in event_json and in timeline_events.sender_is_webhook (spec §9).
    */
   isWebhook?: boolean;
+  /**
+   * The sender's current avatar key as carried by the event itself (Discord: the
+   * CDN URL `DiscordChannelClient.resolveAvatar` would return, derived from the
+   * gateway payload by the same function). Lets the avatar tracker detect a change
+   * by string compare, with no request (ARCHITECTURE.md §6b). Absent on providers
+   * whose events carry no avatar reference (Matrix, IRC).
+   */
+  avatarKey?: string;
 }
 
 /**
@@ -684,6 +692,12 @@ export interface ChannelClient {
    * `ProviderCapabilities.avatars` (absent on IRC, which has no avatars).
    */
   resolveAvatar?(userId: string): Promise<AvatarRef | null | undefined>;
+  /**
+   * The scope per-channel avatars resolved through this client belong to (the
+   * avatar cache's `user_avatars.scope`, ARCHITECTURE.md §6b): the Discord guild
+   * id, the Matrix room id; undefined when the channel has none (a Discord DM).
+   */
+  readonly avatarScope?: string;
 }
 
 /**

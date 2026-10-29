@@ -270,8 +270,8 @@ test("resetStaleSessions flips only running/created to interrupted and returns t
   });
 });
 
-test("LATEST_SCHEMA_VERSION is 35", () => {
-  assert.equal(LATEST_SCHEMA_VERSION, 35);
+test("LATEST_SCHEMA_VERSION is 36", () => {
+  assert.equal(LATEST_SCHEMA_VERSION, 36);
 });
 
 // --- Issue #16: the memory_chunks FTS triggers round-trip insert→MATCH→delete→MATCH ---

@@ -5,6 +5,7 @@ import type { MediaModality } from "./describe.js";
 import type { PipelineActivityBus, PipelineActivityKind, PipelineStats } from "../observability/pipelines.js";
 import { CaptionWorker, type CaptionWorkerOptions } from "./worker.js";
 import type { BudgetHooks } from "../budget/index.js";
+import type { AvatarCaptioner } from "../avatars/captioner.js";
 
 export interface CaptionConfig {
   worker_count?: number;
@@ -75,6 +76,12 @@ export interface CaptionWorkerPoolOptions {
   onCaptioned?: CaptionWorkerOptions["onCaptioned"];
   /** Soft refusals of captions (spec REFUSAL-HANDLING §5.2.3), see {@link CaptionWorkerOptions.softRefusal}. */
   softRefusal?: CaptionWorkerOptions["softRefusal"];
+  /**
+   * Avatar captions (ARCHITECTURE.md §7a "Avatar captions"): the pool's second
+   * claim source, `avatar_images` rows in `pending`, claimed only with capacity
+   * left after message media (lowest priority). Absent = no avatar captioning.
+   */
+  avatars?: AvatarCaptioner;
   logger: { info(msg: string, data?: Record<string, unknown>): void; warn(msg: string, data?: Record<string, unknown>): void; error(msg: string, data?: Record<string, unknown>): void };
 }
 
@@ -120,6 +127,10 @@ export class CaptionWorkerPool {
     const resetCount = await this.options.storage.resetStaleCaptions();
     if (resetCount > 0) {
       this.options.logger.info("caption_reset_stale", { count: resetCount });
+    }
+    if (this.options.avatars) {
+      const avatarReset = await this.options.avatars.store.resetStale();
+      if (avatarReset > 0) this.options.logger.info("avatar_caption_reset_stale", { count: avatarReset });
     }
     this.schedulePoll(500);
   }
@@ -191,6 +202,31 @@ export class CaptionWorkerPool {
     const captionAll = this.options.config.caption_all ?? false;
     const captionAssistant = captionAll || (this.options.config.caption_assistant_messages ?? false);
     const claimed = await this.options.storage.claimPendingCaptions(available, captionAll, captionAssistant);
+    // Second claim source (§7a "Avatar captions"): avatars take only the capacity
+    // message media left, so trigger-group media, then other media, come first.
+    const avatars = this.options.avatars;
+    const claimedAvatars =
+      avatars?.available && claimed.length < available ? await avatars.store.claimPending(available - claimed.length) : [];
+    for (const image of claimedAvatars) {
+      const work = avatars!
+        .processClaimed(image)
+        .catch((error) =>
+          this.options.logger.warn("avatar_caption_failed", {
+            contentHash: image.content_hash,
+            attempts: image.caption_attempts,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        )
+        .finally(() => {
+          this.activeWorkers.delete(work);
+          if (this.running) this.schedulePoll(0);
+        });
+      this.activeWorkers.add(work);
+    }
+    if (claimed.length === 0 && claimedAvatars.length > 0) {
+      if (this.running) this.schedulePoll(500);
+      return;
+    }
     if (claimed.length === 0) {
       await new Promise<void>((resolve) => {
         this.wakeResolve = resolve;

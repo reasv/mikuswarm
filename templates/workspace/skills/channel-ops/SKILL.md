@@ -29,8 +29,11 @@ Grouped tools for acting ON the channel rather than just talking in it.
   message (the timeline already shows aggregate counts).
 - **Lookups**: `channel_info` (topic, member count, settings) and `member_info`
   (display name, avatar, membership) answer questions about the room and its
-  people.<!-- if avatars --> To look at, save or ask about someone's profile
-  picture, use `avatar` (see the avatars skill).<!-- end -->
+  people.<!-- if avatars --> `member_info` also shows their current avatar's
+  cached caption (plus a small image when you can see images; `avatar: false`
+  skips it). To look at, save or ask about someone's profile picture, use
+  `avatar` (see the avatars skill): `describe` without a prompt is cached and
+  cheap, a `prompt` costs one request per avatar.<!-- end -->
 - **Identity**: `set_profile` changes your own display name/avatar where the
   provider allows it. Only on explicit request from your operator or a clearly
   appropriate occasion — not casually.

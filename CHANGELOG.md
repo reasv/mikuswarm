@@ -32,6 +32,17 @@ Unreleased section; it is not part of any release's notes.
   accept per request (`max_images`), and `describe` sends one caption request per
   avatar. `member_info` now shows the avatar on Discord and points at the tool.
   Needs the rebuilt native module (new `userAvatar` binding).
+- **Avatar captions**: each unique profile picture now gets one plain caption,
+  stored and reused by everyone with that picture and by every tool.
+  `member_info` shows the person's current avatar caption (and, for models that
+  see images, a small copy of the picture; `avatar: false` skips it), and
+  `avatar` `describe` without a prompt returns the stored caption instead of
+  paying for a new one. A new `[avatars]` block turns on automatic tracking
+  (`auto_caption = true`, off by default): when someone posts, a new or changed
+  avatar is fetched and captioned in the background, except in rooms with
+  `isolated` visibility or listed in `deny_rooms`. `[captioning.avatar]` sets the
+  avatar caption prompt and length. A schema migration (v36) adds the avatar
+  cache tables; images are kept under `<data_dir>/avatars/`.
 - **Hosted attachments on IRC**: a new `[media_hosts.<name>]` block (`kind =
   "directory"`: files are written under unguessable names into a directory you
   serve at `base_url`) and `[irc].media_host = "<name>"` let an IRC agent send
