@@ -51,6 +51,7 @@ use crate::{
         MatrixResolveTargetResult, MatrixSendRequest, MatrixSendResult,
         MatrixSetProfileRequest, MatrixSetProfileResult,
         MatrixSyncState, MatrixUploadMediaRequest, MatrixUploadMediaResult,
+        MatrixUserAvatarRequest, MatrixUserAvatarResult, MatrixUserAvatarStatus,
         MatrixVerificationState, NativeLifecycleStage, StoredSession,
     },
     auth::session,
@@ -1163,6 +1164,112 @@ pub(crate) async fn member_info_internal(
         is_self: user_id == self_user_id,
         is_direct: room.is_direct().await.unwrap_or(false),
     })
+}
+
+/// Resolve (and optionally download) a user's avatar for the `userAvatar` NAPI
+/// method (ARCHITECTURE.md §10 "Avatar tool"). Order: the user's member avatar in
+/// `room_id` when the room is known and the member event carries one (`room`), else
+/// the global profile avatar (`profile`). A 404 from the profile endpoint is "no such
+/// user"; a profile without `avatar_url` is "no avatar".
+pub(crate) async fn user_avatar_internal(
+    client: &Client,
+    request: &MatrixUserAvatarRequest,
+) -> MatrixResult<MatrixUserAvatarResult> {
+    let user_id: OwnedUserId = UserId::parse(request.user_id.trim())?.to_owned();
+    let mut display_name: Option<String> = None;
+    let mut resolved: Option<(matrix_sdk::ruma::OwnedMxcUri, &'static str)> = None;
+
+    let room = request
+        .room_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| RoomId::parse(value).ok())
+        .and_then(|room_id| client.get_room(&room_id));
+    if let Some(room) = room {
+        if let Ok(Some(member)) = room.get_member(&user_id).await {
+            display_name = member.display_name().map(ToOwned::to_owned);
+            if let Some(avatar) = member.avatar_url() {
+                resolved = Some((avatar.to_owned(), "room"));
+            }
+        }
+    }
+
+    if resolved.is_none() {
+        match client.account().fetch_user_profile_of(&user_id).await {
+            Ok(profile) => {
+                if display_name.is_none() {
+                    display_name = profile
+                        .get("displayname")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+                let avatar = profile
+                    .get("avatar_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(matrix_sdk::ruma::OwnedMxcUri::from);
+                match avatar {
+                    Some(mxc) if mxc.is_valid() => resolved = Some((mxc, "profile")),
+                    _ => {
+                        return Ok(MatrixUserAvatarResult {
+                            status: MatrixUserAvatarStatus::None,
+                            source: None,
+                            mxc_uri: None,
+                            display_name,
+                            content_type: None,
+                            size_bytes: None,
+                            format: None,
+                        })
+                    }
+                }
+            }
+            Err(err) => {
+                let not_found = err
+                    .as_client_api_error()
+                    .map(|api| api.status_code.as_u16() == 404)
+                    .unwrap_or(false);
+                if not_found {
+                    return Ok(MatrixUserAvatarResult {
+                        status: MatrixUserAvatarStatus::NotFound,
+                        source: None,
+                        mxc_uri: None,
+                        display_name,
+                        content_type: None,
+                        size_bytes: None,
+                        format: None,
+                    });
+                }
+                return Err(err.into());
+            }
+        }
+    }
+
+    let Some((mxc, source)) = resolved else {
+        unreachable!("avatar resolution returns early when unresolved")
+    };
+    let mut result = MatrixUserAvatarResult {
+        status: MatrixUserAvatarStatus::Ok,
+        source: Some(source.to_string()),
+        mxc_uri: Some(mxc.to_string()),
+        display_name,
+        content_type: None,
+        size_bytes: None,
+        format: None,
+    };
+    if let Some(output_path) = request
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let (size_bytes, format) =
+            media::download_avatar(client, &mxc, output_path, request.size_limit).await?;
+        result.size_bytes = Some(size_bytes);
+        result.format = Some(format.to_string());
+    }
+    Ok(result)
 }
 
 /// The currently-JOINED members of a room (ARCHITECTURE.md §9e, `user_activity`

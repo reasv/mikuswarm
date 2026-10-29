@@ -500,6 +500,44 @@ pub struct MatrixUploadMediaResult {
     pub content_type: String,
 }
 
+/// `userAvatar` request (ARCHITECTURE.md §10 "Avatar tool"): resolve a user's
+/// avatar (room member avatar when `room_id` is known and the user has a member
+/// event with one, else the global profile avatar) and, when `output_path` is set,
+/// download it (512×512 scale thumbnail, falling back to the original file).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatrixUserAvatarRequest {
+    pub room_id: Option<String>,
+    pub user_id: String,
+    pub output_path: Option<String>,
+    pub size_limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MatrixUserAvatarStatus {
+    /// Resolved (and downloaded when an output path was given).
+    Ok,
+    /// The user exists but has no avatar.
+    None,
+    /// No such user (profile lookup 404 / M_NOT_FOUND).
+    NotFound,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatrixUserAvatarResult {
+    pub status: MatrixUserAvatarStatus,
+    /// `room` (per-room member avatar) or `profile` (global profile avatar).
+    pub source: Option<String>,
+    pub mxc_uri: Option<String>,
+    pub display_name: Option<String>,
+    pub content_type: Option<String>,
+    pub size_bytes: Option<u64>,
+    /// `thumbnail` or `file`: which media format the download used.
+    pub format: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatrixDownloadMediaRequest {

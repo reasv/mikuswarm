@@ -22,6 +22,7 @@ pub use types::{
     MatrixSendRequest, MatrixSendResult, MatrixSetProfileRequest, MatrixSetProfileResult,
     MatrixStateLayout, MatrixSyncState, MatrixTypingRequest,
     MatrixUploadMediaRequest, MatrixUploadMediaResult, MatrixUploadMediaThumbnail,
+    MatrixUserAvatarRequest, MatrixUserAvatarResult, MatrixUserAvatarStatus,
     MatrixVerificationState,
     NativeLifecycleStage, StoredSession,
 };

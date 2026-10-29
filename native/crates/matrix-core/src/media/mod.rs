@@ -355,3 +355,51 @@ pub async fn download_media(
         MatrixError::State("target event does not contain downloadable media".to_string())
     })
 }
+
+/// Download an avatar (`mxc://`) for the avatar tool (ARCHITECTURE.md §10 "Avatar
+/// tool"). Requests a 512×512 scaled thumbnail first — avatars are small in
+/// practice and the thumbnail bounds a hostile multi-MB "avatar" — and falls back to
+/// the original file when the server has no thumbnail for it. The SDK uses
+/// authenticated media automatically when the homeserver supports it. Rejects a
+/// payload over `size_limit`; writes the bytes to `output_path`.
+/// Returns `(size_bytes, format)` where `format` is `thumbnail` or `file`.
+pub async fn download_avatar(
+    client: &matrix_sdk::Client,
+    mxc: &matrix_sdk::ruma::MxcUri,
+    output_path: &str,
+    size_limit: Option<u64>,
+) -> MatrixResult<(u64, &'static str)> {
+    use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
+    use matrix_sdk::ruma::events::room::MediaSource;
+
+    let source = MediaSource::Plain(mxc.to_owned());
+    let thumbnail = MediaRequestParameters {
+        source: source.clone(),
+        format: MediaFormat::Thumbnail(MediaThumbnailSettings::new(
+            UInt::from(512u32),
+            UInt::from(512u32),
+        )),
+    };
+    let (data, format) = match client.media().get_media_content(&thumbnail, true).await {
+        Ok(data) if !data.is_empty() => (data, "thumbnail"),
+        _ => {
+            let file = MediaRequestParameters { source, format: MediaFormat::File };
+            (client.media().get_media_content(&file, true).await?, "file")
+        }
+    };
+
+    let size_bytes = data.len() as u64;
+    if let Some(limit) = size_limit {
+        if size_bytes > limit {
+            return Err(MatrixError::State(format!(
+                "avatar size ({size_bytes} bytes) exceeds download limit ({limit} bytes)"
+            )));
+        }
+    }
+    let resolved = PathBuf::from(output_path);
+    if let Some(parent) = resolved.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&resolved, &data).await?;
+    Ok((size_bytes, format))
+}

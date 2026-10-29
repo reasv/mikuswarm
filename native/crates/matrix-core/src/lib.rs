@@ -30,6 +30,7 @@ use crate::{
         MatrixReadMessagesRequest, MatrixResolveLinkPreviewsRequest,
         MatrixResolveTargetRequest, MatrixRoomMembersRequest, MatrixSendRequest,
         MatrixSetProfileRequest, MatrixTypingRequest, MatrixUploadMediaRequest,
+        MatrixUserAvatarRequest,
     },
     client::{
         channel_info_internal, create_poll_internal, delete_message_internal,
@@ -39,7 +40,7 @@ use crate::{
         message_summary_internal, pin_message_internal, poll_vote_internal,
         react_message_internal, read_messages_internal, resolve_target_internal,
         room_members_internal, send_message_internal, set_profile_internal, set_typing_internal,
-        unpin_message_internal, upload_media_internal, MatrixCoreService,
+        unpin_message_internal, upload_media_internal, user_avatar_internal, MatrixCoreService,
     },
 };
 
@@ -462,6 +463,26 @@ impl MatrixCoreClient {
             inner.client().map_err(to_napi_error)?
         };
         let result = download_media_internal(&client, &request.room_id, &request.event_id, &request.output_path, request.size_limit)
+            .await
+            .map_err(to_napi_error)?;
+        serde_json::to_string(&result).map_err(|err| napi::Error::from_reason(err.to_string()))
+    }
+
+    #[napi(js_name = "userAvatar")]
+    pub async fn user_avatar(&self, request_json: String) -> napi::Result<String> {
+        let request: MatrixUserAvatarRequest = serde_json::from_str(&request_json)
+            .map_err(|err| napi::Error::from_reason(err.to_string()))?;
+        let client = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| napi::Error::from_reason("matrix client mutex poisoned"))?;
+            if !inner.is_running() {
+                return Err(napi::Error::from_reason("client is not running"));
+            }
+            inner.client().map_err(to_napi_error)?
+        };
+        let result = user_avatar_internal(&client, &request)
             .await
             .map_err(to_napi_error)?;
         serde_json::to_string(&result).map_err(|err| napi::Error::from_reason(err.to_string()))
