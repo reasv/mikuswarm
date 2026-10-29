@@ -436,6 +436,12 @@ export interface ProviderCapabilities {
   linkPreviews: "provider" | "none";
   singleAttachmentPerMessage: boolean;
   membershipRoster: boolean;
+  /**
+   * Users have profile pictures the bot can resolve (`ChannelClient.resolveAvatar`).
+   * Matrix, Discord: true; IRC: absent. Gates the `avatar` tool and the workspace
+   * prompt condition `avatars` (ARCHITECTURE.md §10 "Avatar tool", §9a).
+   */
+  avatars?: boolean;
 }
 
 /**
@@ -533,6 +539,30 @@ export interface MemberInfo {
   membership?: string;
   isSelf: boolean;
   isDirect: boolean;
+}
+
+/** Where a resolved avatar comes from (ARCHITECTURE.md §10 "Avatar tool"). */
+export type AvatarSource =
+  | "room" // Matrix per-room member avatar (m.room.member avatar_url)
+  | "profile" // Matrix global profile avatar (user not in the room, or no per-room one)
+  | "server" // Discord per-guild member avatar
+  | "global" // Discord user avatar
+  | "default"; // platform default image (Discord embed avatars): the user set none
+
+/** A resolved avatar returned by {@link ChannelClient.resolveAvatar}. */
+export interface AvatarRef {
+  userId: string;
+  displayName?: string;
+  source: AvatarSource;
+  /** Stable identity of the image (mxc URI or CDN URL); equal refs are fetched once. */
+  key: string;
+  /** Public http(s) URL, when one exists (Discord CDN). Fetched via the session FetchClient. */
+  url?: string;
+  /**
+   * Provider-side download for refs with no public URL (Matrix mxc). Writes the
+   * image to `outputPath`; throws when the payload exceeds `maxBytes`.
+   */
+  download?(outputPath: string, maxBytes: number): Promise<{ contentType?: string; sizeBytes: number }>;
 }
 
 /** Neutral history page request (spec §11.3). `cursor` = Matrix next_batch or snowflake. */
@@ -648,6 +678,12 @@ export interface ChannelClient {
   createPoll?(req: CreatePollRequest): Promise<CreatePollResult>;
   /** Present iff `ProviderCapabilities.pollVote`. */
   votePoll?(req: VotePollRequest): Promise<VotePollResult>;
+  /**
+   * Resolve a user's avatar. `null` = the user exists but has no avatar (and the
+   * platform has no default image); `undefined` = no such user. Present iff
+   * `ProviderCapabilities.avatars` (absent on IRC, which has no avatars).
+   */
+  resolveAvatar?(userId: string): Promise<AvatarRef | null | undefined>;
 }
 
 /**

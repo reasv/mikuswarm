@@ -66,6 +66,8 @@ const CONDITION_EVALUATORS = {
   pollVote: (c: ProviderCapabilities) => c.pollVote,
   threads: (c: ProviderCapabilities) => c.threads,
   history: (c: ProviderCapabilities) => c.history,
+  /** Users have profile pictures; the `avatar` tool exists (§10 "Avatar tool"). */
+  avatars: (c: ProviderCapabilities) => c.avatars === true,
 } satisfies Record<string, (caps: ProviderCapabilities) => boolean>;
 
 export type PromptConditionKey = keyof typeof CONDITION_EVALUATORS;

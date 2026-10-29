@@ -11,6 +11,7 @@ tools:
   - channel_info
   - member_info
   - set_profile
+  - avatar
 ---
 
 # Channel Operations
@@ -27,7 +28,9 @@ Grouped tools for acting ON the channel rather than just talking in it.
 - **Reactions**: `list_reactions` shows who reacted with what on a specific
   message (the timeline already shows aggregate counts).
 - **Lookups**: `channel_info` (topic, member count, settings) and `member_info`
-  (roles, join date, presence) answer questions about the room and its people.
+  (display name, avatar, membership) answer questions about the room and its
+  people.<!-- if avatars --> To look at, save or ask about someone's profile
+  picture, use `avatar` (see the avatars skill).<!-- end -->
 - **Identity**: `set_profile` changes your own display name/avatar where the
   provider allows it. Only on explicit request from your operator or a clearly
   appropriate occasion — not casually.

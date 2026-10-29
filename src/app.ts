@@ -154,6 +154,7 @@ import {
   createReactTool,
   createBashTool,
   createReadImageTool,
+  createAvatarTool,
   READ_IMAGE_MAX_SOURCE_BYTES,
   createSearchMemoryTool,
   createRecallMemoryTool,
@@ -7203,6 +7204,30 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             }
           : undefined,
       }),
+      // avatar (ARCHITECTURE.md §10 "Avatar tool"): providers whose users have
+      // profile pictures. `view` attaches at most the session's per-request image
+      // limit — the smallest `max_images` over every image-capable member the
+      // session can reach (factory.resolveSessionMaxImages, read at call time).
+      ...(channelClient && caps.avatars && channelClient.resolveAvatar
+        ? [
+            createAvatarTool({
+              workspaceRoot: sessionWsRoot,
+              provider: target.provider,
+              channelClient,
+              defaultUserId: inbound.trigger?.triggeredBy?.id ?? inbound.event.sender?.id,
+              modelHasVision: replyModelSeesImages,
+              resolveMaxImages: () => factory.resolveSessionMaxImages(sessionType, inbound.timelineKey, sessionId),
+              maxImageBytes: resolveReadImageMaxBytes(config, replyModelConfig.image_input_bytes),
+              inferenceImageOptions,
+              fetchClient,
+              downloadSizeLimit,
+              captionClient: sessionCaptionClients.get("image"),
+              defaultPrompt: defaultPrompts.get("image"),
+              agentSessionId: sessionId,
+              recordToolUsage,
+            }),
+          ]
+        : []),
       ...(replyModelSeesImages ? [createReadImageTool({ workspaceRoot: sessionWsRoot, maxImageBytes: resolveReadImageMaxBytes(config, replyModelConfig.image_input_bytes), inferenceImageOptions, fetchClient, maxSourceBytes: Math.min(downloadSizeLimit, READ_IMAGE_MAX_SOURCE_BYTES) })] : []),
       createSearchMemoryTool({ workspaceRoot: sessionWsRoot, ...memoryToolHooks }),
       ...(retrieval

@@ -18,6 +18,7 @@ export {
 } from "./memory.js";
 export { createMediaTool, type MediaToolContext } from "./media.js";
 export { createReadImageTool, READ_IMAGE_MAX_SOURCE_BYTES, type ReadImageToolContext } from "./read-image.js";
+export { createAvatarTool, type AvatarToolContext } from "./avatar.js";
 export { createWebFetchTool, createWebSearchTool } from "./web.js";
 export { createDanbooruTool, type DanbooruToolContext } from "./danbooru.js";
 export { createXFetchTool, type XFetchToolContext } from "./x-fetch.js";

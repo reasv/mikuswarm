@@ -12,6 +12,7 @@ import { createSetProfileTool } from "./set-profile.js";
 import { createSpawnSessionTool } from "./spawn-session.js";
 import { createDelegateToSessionTool } from "./delegate.js";
 import { createMediaTool } from "./media.js";
+import { createAvatarTool } from "./avatar.js";
 // SESSION-RECORDS CONTRACT §4: control tools that count as resumeWorkExempt.
 import { createNoReplyTool } from "./no-reply.js";
 import { createLoadSkillTool } from "./load-skill.js";
@@ -64,6 +65,8 @@ const RESUME_EXEMPT_TOOL_FACTORIES: ReadonlyArray<(context: never) => AgentTool>
   createSpawnSessionTool,
   createDelegateToSessionTool,
   createMediaTool,
+  // avatar (ARCHITECTURE.md §10): regenerable by re-calling, like media.
+  createAvatarTool,
   // Control tools (CONTRACT §4): pure control-flow, no stateful work.
   createNoReplyTool as unknown as (context: never) => AgentTool,
   createLoadSkillTool as unknown as (context: never) => AgentTool,

@@ -5,10 +5,12 @@
  * `ChannelClient` interface. Constructed by `MatrixProvider.channelClient()` and
  * passed into tools instead of the raw native client.
  *
- * The Matrix provider has `membershipRoster: true`, `pollCreate: true`, and
- * `pollVote: true`, so `members`, `createPoll`, and `votePoll` are all present.
+ * The Matrix provider has `membershipRoster: true`, `pollCreate: true`,
+ * `pollVote: true` and `avatars: true`, so `members`, `createPoll`, `votePoll` and
+ * `resolveAvatar` are all present.
  */
 import type {
+  AvatarRef,
   ChannelClient,
   ChannelInfo,
   CreatePollRequest,
@@ -100,6 +102,37 @@ export class MatrixChannelClient implements ChannelClient {
       membership: info.membership,
       isSelf: info.isSelf,
       isDirect: info.isDirect,
+    };
+  }
+
+  /**
+   * Resolve a user's avatar (ARCHITECTURE.md §10 "Avatar tool"): the member avatar
+   * in this room when there is one (`room`), else the global profile avatar
+   * (`profile`). The returned ref's `download` calls the native `userAvatar` again
+   * with an output path — it re-resolves (member state is cached locally) and
+   * fetches the mxc through the SDK's authenticated-media path.
+   */
+  async resolveAvatar(userId: string): Promise<AvatarRef | null | undefined> {
+    // Not a Matrix user id (e.g. a display name): "no such user", not a native error.
+    if (!/^@[^\s:]+:\S+$/.test(userId.trim())) return undefined;
+    userId = userId.trim();
+    const roomId = this.#roomId;
+    const client = this.#client;
+    const resolved = await client.userAvatar({ roomId, userId });
+    if (resolved.status === "not_found") return undefined;
+    if (resolved.status === "none" || !resolved.mxcUri) return null;
+    return {
+      userId,
+      displayName: resolved.displayName ?? undefined,
+      source: resolved.source === "room" ? "room" : "profile",
+      key: resolved.mxcUri,
+      async download(outputPath: string, maxBytes: number) {
+        const result = await client.userAvatar({ roomId, userId, outputPath, sizeLimit: maxBytes });
+        if (result.status !== "ok" || typeof result.sizeBytes !== "number") {
+          throw new Error(`avatar is no longer available (status ${result.status})`);
+        }
+        return { contentType: result.contentType ?? undefined, sizeBytes: result.sizeBytes };
+      },
     };
   }
 

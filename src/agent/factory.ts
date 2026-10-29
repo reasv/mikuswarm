@@ -616,8 +616,53 @@ export interface ForkContextDeps {
   logger?: Logger;
 }
 
+/**
+ * Smallest `max_images` over the image-capable members of the given heads' fallback
+ * chains (ARCHITECTURE.md §10 "Avatar tool"). Text-only members are ignored (they
+ * never receive images); `undefined` when no image-capable member sets a cap.
+ * Unknown heads are skipped.
+ */
+export function minChainMaxImages(heads: Iterable<string>, models: Record<string, ModelConfig>): number | undefined {
+  let min: number | undefined;
+  for (const head of new Set(heads)) {
+    if (!models[head]) continue;
+    for (const entry of resolveModelChain(head, models)) {
+      if (!entry.config.input_modalities.includes("image")) continue;
+      const cap = entry.config.max_images;
+      if (cap !== undefined && (min === undefined || cap < min)) min = cap;
+    }
+  }
+  return min;
+}
+
+/** Bound on remembered per-session image caps (oldest evicted first). */
+const SESSION_IMAGE_CAP_MEMORY = 1024;
+
 export class AgentSessionFactory {
   constructor(private readonly options: AgentFactoryOptions) {}
+
+  /**
+   * Per-session image cap over EVERY model the session can reach (the default
+   * chain, the routed cascade and per-user preferences, refusal-rule entries and a
+   * resumed pin), recorded by {@link create}. `null` = reachable, no member capped.
+   */
+  readonly #sessionImageCaps = new Map<string, number | null>();
+
+  /**
+   * Most images one request of this session may carry: the smallest `max_images`
+   * over the image-capable members of the session's resolved reply chain(s)
+   * (ARCHITECTURE.md §10 "Avatar tool"). Once {@link create} has run for
+   * `sessionId`, every model that session can reach is covered (routed cascade,
+   * per-user preferences, refusal entries) so a fallover or a preference switch can
+   * never land on a member with a smaller cap. Before that (or without a session id)
+   * the session type's per-agent default chain is used. `undefined` = no cap.
+   */
+  resolveSessionMaxImages(sessionType: string, timelineKey?: string, sessionId?: string): number | undefined {
+    if (sessionId !== undefined && this.#sessionImageCaps.has(sessionId)) {
+      return this.#sessionImageCaps.get(sessionId) ?? undefined;
+    }
+    return minChainMaxImages([this.resolveModelKey(sessionType, timelineKey)], this.options.config.models);
+  }
 
   /**
    * Resolve the SessionTypeConfig for a given session type name.
@@ -1006,6 +1051,20 @@ export class AgentSessionFactory {
     // Model prompts (ARCHITECTURE.md §8 "Model prompts"): resolved and read once
     // for every member this session can reach, held for its lifetime, and applied
     // per attempt to whichever member serves.
+    const reachableHeads = [
+      modelKey,
+      ...routedCascade,
+      ...(userSelection ? (userLimit!.resolution.models ?? []) : []),
+      ...refusalHeads,
+    ];
+    // Image cap over every reachable model (avatar tool view limit, §10).
+    this.#sessionImageCaps.delete(session.id);
+    this.#sessionImageCaps.set(session.id, minChainMaxImages(reachableHeads, this.options.config.models) ?? null);
+    while (this.#sessionImageCaps.size > SESSION_IMAGE_CAP_MEMORY) {
+      const oldest = this.#sessionImageCaps.keys().next().value;
+      if (oldest === undefined) break;
+      this.#sessionImageCaps.delete(oldest);
+    }
     const modelPrompts = await this.loadSessionModelPrompts({
       heads: [
         modelKey,

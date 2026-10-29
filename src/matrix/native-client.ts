@@ -45,6 +45,8 @@ import type {
   MatrixTypingRequest,
   MatrixUploadMediaRequest,
   MatrixUploadMediaResult,
+  MatrixUserAvatarRequest,
+  MatrixUserAvatarResult,
 } from "./native-types.js";
 import { decodeNativeDiagnostics, decodeNativeEvents, decodeSendResult } from "./events.js";
 
@@ -69,6 +71,7 @@ type NativeBindingClient = {
   channelInfo(requestJson: string): Promise<string>;
   uploadMedia(requestJson: string): Promise<string>;
   downloadMedia(requestJson: string): Promise<string>;
+  userAvatar(requestJson: string): Promise<string>;
   reactMessage(requestJson: string): Promise<string>;
   listReactions(requestJson: string): Promise<string>;
   recordCustomEmojiUsage(requestJson: string): void;
@@ -199,6 +202,11 @@ export class MatrixNativeClient {
 
   async downloadMedia(request: MatrixDownloadMediaRequest): Promise<MatrixDownloadMediaResult> {
     return parseNativeJson(await this.#client.downloadMedia(JSON.stringify(request)), "downloadMedia");
+  }
+
+  /** Resolve (and with `outputPath`, download) a user's avatar (§10 "Avatar tool"). */
+  async userAvatar(request: MatrixUserAvatarRequest): Promise<MatrixUserAvatarResult> {
+    return parseNativeJson(await this.#client.userAvatar(JSON.stringify(request)), "userAvatar");
   }
 
   async reactMessage(request: MatrixReactRequest): Promise<MatrixReactResult> {

@@ -99,6 +99,7 @@ function reconstructTools(config: any): { tools: AgentTool[]; skipped: string[] 
     ["read_messages", () => T.createReadMessagesTool({ client: STUB, roomId: ROOM } as any)],
     ["member_info", () => T.createMemberInfoTool({ client: STUB, roomId: ROOM } as any)],
     ["channel_info", () => T.createChannelInfoTool({ client: STUB, roomId: ROOM } as any)],
+    ["avatar", () => T.createAvatarTool({ workspaceRoot: WS, provider: "matrix", channelClient: STUB, modelHasVision: multimodal, maxImageBytes: 5_000_000, inferenceImageOptions: {} } as any)],
     ["create_poll", () => T.createCreatePollTool({ client: STUB, roomId: ROOM } as any)],
     ["poll_vote", () => T.createPollVoteTool({ client: STUB, roomId: ROOM } as any)],
     // DB-backed search/recap

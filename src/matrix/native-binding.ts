@@ -20,6 +20,7 @@ export declare class MatrixCoreClient {
   channelInfo(requestJson: string): Promise<string>;
   uploadMedia(requestJson: string): Promise<string>;
   downloadMedia(requestJson: string): Promise<string>;
+  userAvatar(requestJson: string): Promise<string>;
   reactMessage(requestJson: string): Promise<string>;
   listReactions(requestJson: string): Promise<string>;
   recordCustomEmojiUsage(requestJson: string): void;

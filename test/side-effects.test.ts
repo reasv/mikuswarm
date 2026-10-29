@@ -76,7 +76,7 @@ test("toolEffect: reads redo-safe; posting, writes, shell irreversible", () => {
   for (const name of ["read_messages", "search_messages", "recall_memory", "web_search", "x_search", "youtube_fetch",
     "yotsuba", "danbooru", "find_source", "read_image", "emoji_list", "list_members", "member_info", "channel_info",
     "expand_summary", "recap", "user_activity", "user_profile_read", "character_card_read", "read_session_record",
-    "read_session_transcript", "load_skill", "tool_search", "search_files", "no_reply", "media"]) {
+    "read_session_transcript", "load_skill", "tool_search", "search_files", "no_reply", "media", "avatar"]) {
     assert.equal(toolEffect(name), "redo_safe", name);
   }
   for (const name of ["send_message", "send_dm", "send_to_channel", "edit_message", "create_poll", "poll_vote",

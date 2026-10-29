@@ -78,7 +78,7 @@ something is gone. Entries marked with a skill live behind it; load it first.
 
 Images attached to the trigger message are already visible to you as image
 blocks (`image_block="true"`). For everything else — other files or URLs,
-older images, YouTube — load the media skill.
+older images, YouTube — load the media skill.<!-- if avatars --> Profile pictures (pfp/avatar): load the avatars skill.<!-- end -->
 
 ## Context Format
 

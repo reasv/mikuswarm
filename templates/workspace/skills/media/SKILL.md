@@ -5,6 +5,7 @@ tools:
   - media
   - read_image
   - youtube_fetch
+  - avatar
 ---
 
 # Media Handling
@@ -41,6 +42,10 @@ question hinges on visual detail.
   with an error saying what it is.
 - Don't `read_image` images already attached to the current trigger.
 
+<!-- if avatars -->
+Profile pictures: `avatar` (see the avatars skill).
+
+<!-- end -->
 ## `youtube_fetch`
 
 Reads a YouTube video's metadata, chapters, and full timestamped transcript, or

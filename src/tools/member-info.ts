@@ -39,7 +39,12 @@ export function createMemberInfoTool(context: MemberInfoToolContext): AgentTool 
         const lines: string[] = [];
         lines.push(`User: ${info.userId}`);
         if (info.displayName) lines.push(`Display name: ${info.displayName}`);
-        if (info.avatarUrl) lines.push(`Avatar: ${info.avatarUrl}`);
+        if (info.avatarUrl) {
+          // Pointer to the avatar tool (ARCHITECTURE.md §10 "Avatar tool"): the raw
+          // reference is not fetchable by any other tool.
+          const pointer = context.channelClient.resolveAvatar ? " (avatar tool: view, save or describe it)" : "";
+          lines.push(`Avatar: ${info.avatarUrl}${pointer}`);
+        }
         if (info.membership) lines.push(`Membership: ${info.membership}`);
         if (info.isSelf) lines.push(`(this is you)`);
         if (info.isDirect) lines.push(`DM ${t.channelNoun}: yes`);

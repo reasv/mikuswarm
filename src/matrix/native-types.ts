@@ -362,6 +362,27 @@ export type MatrixDownloadMediaResult = {
   sizeBytes: number;
 };
 
+/** `userAvatar` request (ARCHITECTURE.md §10 "Avatar tool"). Without `outputPath`
+ *  the call only resolves; with it the avatar is also downloaded there. */
+export type MatrixUserAvatarRequest = {
+  roomId?: string;
+  userId: string;
+  outputPath?: string;
+  sizeLimit?: number;
+};
+
+export type MatrixUserAvatarResult = {
+  status: "ok" | "none" | "not_found";
+  /** `room` (per-room member avatar) or `profile` (global profile avatar). */
+  source?: "room" | "profile";
+  mxcUri?: string;
+  displayName?: string;
+  contentType?: string;
+  sizeBytes?: number;
+  /** Which media format the download used. */
+  format?: "thumbnail" | "file";
+};
+
 export type MatrixLinkPreviewSource = {
   url: string;
   sourceKind: MatrixLinkPreviewSourceKind;

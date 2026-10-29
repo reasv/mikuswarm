@@ -65,6 +65,8 @@ const REDO_SAFE_TOOLS = new Set([
   "find_source",
   // media analysis with a model (posts nothing)
   "media",
+  // profile pictures: saves under downloads/ (idempotent), views or captions them
+  "avatar",
   // control flow
   "load_skill",
   "tool_search",

@@ -1,7 +1,9 @@
 # User avatars: view, save, caption and ask about profile pictures
 
-**Status**: PROPOSED. Target home once implemented: ARCHITECTURE.md §10 "Avatar tool"
-(new subsection after "Media tool"), §6/§7 provider capability notes, §9a condition keys.
+**Status**: IMPLEMENTED — superseded by ARCHITECTURE.md §10 "Avatar tool" (plus the
+§6 `ChannelClient`/provider capability notes and the §9a `avatars` condition key);
+retained for review. Deviations from this text are recorded in the "Implementation
+notes" section at the end.
 
 ## 1. Problem
 
@@ -311,3 +313,22 @@ call; per-user errors in §5.7 cover wrong ids.
 - Conditions: `avatars` key resolves true on Matrix/Discord, false on IRC.
 - Native: build passes; the NAPI method is exercised through the mocked binding in
   unit tests (live homeserver behaviour is verified on deploy).
+
+## Implementation notes (deviations)
+
+- `resolveSessionMaxImages(sessionType, timelineKey, sessionId?)` takes the session id:
+  `create()` records the cap over every model the session can reach (default chain,
+  routed cascade, per-user preferences, refusal-rule entries, resumed pin), and the tool
+  reads it at call time. Without a recorded session it falls back to the default chain
+  as specified. Wider than §5.2's "the session's resolved fallback chain", so that a
+  per-user preference or refusal switch can never exceed the limit either.
+- The `avatars` skill uses `requires_any_tools: [avatar]` instead of wrapping its body
+  in `<!-- if avatars -->`: the skill is then not listed at all where the tool is absent
+  (IRC), so its description line costs nothing there. The `media` / `channel-ops` lines
+  and the `TOOLS.md` sentence are behind `<!-- if avatars -->` as specified.
+- `users` also tolerates a JSON-array string, a comma list and Discord `<@id>` mentions.
+- The native response adds `format` (`thumbnail` | `file`). `contentType` is never set
+  (the SDK's media API returns bytes only); the tool sniffs the bytes as specified.
+- Matrix and Discord reject a value that is not an id of their form (`@local:server`,
+  an all-digit snowflake) locally as "no such user", so a display name gets the §5.7
+  "not found" line instead of a native/REST error.

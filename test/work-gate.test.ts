@@ -237,7 +237,7 @@ test("drift: representative work tools are NOT flagged exempt", () => {
 // added to some OTHER work tool (e.g. `bash`, `browser`, `recap`). This test
 // constructs EVERY first-party tool factory exported from `src/tools/index.ts`,
 // reads each one's static flag, and asserts the flagged set equals EXACTLY the
-// spec §7a + CONTRACT §4 fifteen — so a stray flag on any of the ~31 work tools
+// spec §7a + CONTRACT §4 + avatar sixteen — so a stray flag on any of the ~31 work tools
 // fails here, and dropping a flag off an exempt tool fails too. It is the
 // symmetric closure of the two one-directional tests (which are kept as readable,
 // low-dependency guards).
@@ -247,6 +247,7 @@ test("drift: representative work tools are NOT flagged exempt", () => {
  * verbatim — the EXACT expected flagged set (15 tools).
  */
 const SPEC_EXEMPT_NAMES = [
+  "avatar",
   "create_poll",
   "delegate_to_session",
   "delete_message",
@@ -331,7 +332,7 @@ const STRICT_FACTORY_CONTEXTS: Record<string, () => unknown> = {
   }),
 };
 
-test("issue #15: across the ENTIRE first-party tool set, exactly the 15 spec tools are resumeWorkExempt", () => {
+test("issue #15: across the ENTIRE first-party tool set, exactly the 16 spec tools are resumeWorkExempt", () => {
   const factoryNames = Object.keys(allTools).filter(
     (k) => k.startsWith("create") && typeof (allTools as Record<string, unknown>)[k] === "function",
   );
@@ -358,7 +359,7 @@ test("issue #15: across the ENTIRE first-party tool set, exactly the 15 spec too
   assert.deepEqual(
     [...new Set(flaggedExempt)].sort(),
     [...SPEC_EXEMPT_NAMES].sort(),
-    `resumeWorkExempt set drifted from the spec §7a + CONTRACT §4 fifteen; flagged: ${flaggedExempt.sort().join(", ")}`,
+    `resumeWorkExempt set drifted from the spec §7a + CONTRACT §4 + avatar sixteen; flagged: ${flaggedExempt.sort().join(", ")}`,
   );
   // And it agrees with the shipped context-free derivation.
   assert.deepEqual(

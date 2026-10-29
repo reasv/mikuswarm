@@ -25,6 +25,13 @@ Unreleased section; it is not part of any release's notes.
 
 ### Added
 
+- **User avatars**: a new `avatar` tool (behind a new `avatars` skill, also listed
+  in `media` and `channel-ops`) views, saves, or captions/asks about one or many
+  users' profile pictures on Matrix and Discord. Every avatar is saved under
+  `downloads/avatars/`; `view` never attaches more images than the serving models
+  accept per request (`max_images`), and `describe` sends one caption request per
+  avatar. `member_info` now shows the avatar on Discord and points at the tool.
+  Needs the rebuilt native module (new `userAvatar` binding).
 - **Hosted attachments on IRC**: a new `[media_hosts.<name>]` block (`kind =
   "directory"`: files are written under unguessable names into a directory you
   serve at `base_url`) and `[irc].media_host = "<name>"` let an IRC agent send

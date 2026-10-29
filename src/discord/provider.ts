@@ -225,6 +225,7 @@ export class DiscordProvider implements IChatProvider {
     // For Discord, member_intent is per-account; we use the most-permissive value
     // across accounts (any account with member_intent=true enables the capability).
     membershipRoster: false,
+    avatars: true,
   };
 
   private readonly accounts = new Map<string, AccountRuntime>();

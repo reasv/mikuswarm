@@ -78,6 +78,7 @@ export class MatrixProvider implements IChatProvider {
     linkPreviews: "provider",
     singleAttachmentPerMessage: true,
     membershipRoster: true,
+    avatars: true,
   };
 
   private readonly accounts = new Map<string, AccountRuntime>();
