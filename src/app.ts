@@ -1039,6 +1039,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             gid: process.getgid?.() ?? 0,
             memory: sb.memory,
             cpus: sb.cpus,
+            gpus: sb.gpus,
             pidsLimit: sb.pids_limit,
             readOnlyRoot: sb.read_only_root,
             env: { TZ: getConfiguredTimezone(), ...sb.env },
@@ -1062,6 +1063,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             gid: process.getgid?.() ?? 0,
             memory: config.sandbox.memory,
             cpus: config.sandbox.cpus,
+            gpus: config.sandbox.gpus,
             pidsLimit: config.sandbox.pids_limit,
             readOnlyRoot: config.sandbox.read_only_root,
             env: { TZ: getConfiguredTimezone(), ...config.sandbox.env },
@@ -1102,6 +1104,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
       gid: process.getgid?.() ?? 0,
       memory: config.sandbox.memory,
       cpus: config.sandbox.cpus,
+      gpus: config.sandbox.gpus,
       pidsLimit: config.sandbox.pids_limit,
       readOnlyRoot: config.sandbox.read_only_root,
       // Inject the agent's timezone so in-container `date`/`ls -l` reflect the

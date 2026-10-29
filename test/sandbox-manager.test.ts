@@ -350,6 +350,16 @@ test("createContainer: dns [] ⇒ NO --dns (required for a container:/host netns
   assert.ok(!cap.get().includes("--dns"), "emits no --dns so the netns resolver is inherited");
 });
 
+test("createContainer: gpus unset ⇒ no --gpus; set ⇒ passed verbatim", async () => {
+  const off = captureCreateArgs();
+  await SandboxManager.ensure(baseOptions({ runDocker: off.run }));
+  assert.ok(!off.get().includes("--gpus"));
+  const on = captureCreateArgs();
+  await SandboxManager.ensure(baseOptions({ runDocker: on.run, gpus: "device=0" }));
+  const args = on.get();
+  assert.equal(args[args.indexOf("--gpus") + 1], "device=0");
+});
+
 test("createContainer: dns non-empty ⇒ those servers verbatim", async () => {
   const cap = captureCreateArgs();
   await SandboxManager.ensure(baseOptions({ runDocker: cap.run, dns: ["10.64.0.1"] }));

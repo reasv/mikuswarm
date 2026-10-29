@@ -1226,6 +1226,11 @@ const SandboxBlockSchema = StrictObject({
   // Resource/isolation knobs (room to grow; passed to `docker create`).
   memory: Type.Optional(Type.String()),
   cpus: Type.Optional(Type.Number({ minimum: 0 })),
+  // GPU access (`docker create --gpus <value>`), e.g. "all", "1" or
+  // "device=0". Unset (default) ⇒ no --gpus, the sandbox sees no GPU. Requires
+  // the NVIDIA Container Toolkit on the daemon host; the driver userspace
+  // (nvidia-smi, libcuda) is injected by the runtime, not baked into the image.
+  gpus: Type.Optional(Type.String({ minLength: 1 })),
   pids_limit: Type.Optional(Type.Number({ minimum: 1 })),
   read_only_root: Type.Optional(Type.Boolean()),
   env: Type.Optional(Type.Record(Type.String(), Type.String())),

@@ -5153,6 +5153,9 @@ exec_timeout_ms = 120000       # default per-command timeout (bash can override)
 max_output_bytes = 1048576     # cap per captured stream
 stop_on_shutdown = false
 # optional: memory, cpus, pids_limit, read_only_root, env, binds → docker create
+# gpus: `docker create --gpus` value ("all", "device=0", …). Unset ⇒ no GPU.
+#   Needs the NVIDIA Container Toolkit on the daemon host. Like memory/cpus it
+#   applies at create time only: remove the container to apply a change.
 # dns: DNS servers for `docker create --dns`. Unset ⇒ ["1.1.1.1", "8.8.8.8"]
 #   (default — a bridge network where the daemon's embedded resolver is
 #   unreachable behind the egress firewall). Set to [] to emit NO --dns, which

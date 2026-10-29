@@ -39,6 +39,8 @@ export interface SandboxManagerOptions {
   gid: number;
   memory?: string;
   cpus?: number;
+  /** `docker create --gpus` value ("all", "device=0", …). Undefined ⇒ no GPU. */
+  gpus?: string;
   pidsLimit?: number;
   readOnlyRoot?: boolean;
   env?: Record<string, string>;
@@ -416,6 +418,7 @@ export class SandboxManager implements ExecBackend {
     }
     if (options.memory) args.push("--memory", options.memory);
     if (options.cpus !== undefined) args.push("--cpus", String(options.cpus));
+    if (options.gpus !== undefined) args.push("--gpus", options.gpus);
     if (options.readOnlyRoot) {
       // A read-only rootfs alone breaks the toolchain: pip/cargo/npm/brew/mktemp
       // all need a writable /tmp, and the image's HOME (/home/sandbox, per
