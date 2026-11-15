@@ -280,6 +280,7 @@ export function eventsForEvaluation(
 
 /** The runner's corrective prompts, by opening (current and historical wordings). */
 const NUDGE_OPENINGS: Array<{ prefix: string; variant: string }> = [
+	{ prefix: 'Your last turn was not sent', variant: 'not_sent' },
 	{ prefix: 'Your turn ended without sending a message', variant: 'not_sent' },
 	{ prefix: 'Your previous turn ended without visible text', variant: 'not_sent' },
 	{ prefix: 'You already sent a message but your turn did not end cleanly', variant: 'sent_not_final' }

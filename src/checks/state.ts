@@ -79,6 +79,7 @@ const NO_REPLY_TEXT = "NO_REPLY";
 
 /** The corrective prompts of forced completion, by their stable opening words. */
 const NUDGE_PREFIXES = [
+  "Your last turn was not sent.",
   "Your turn ended without sending a message.",
   "You already sent a message but your turn did not end cleanly.",
 ];

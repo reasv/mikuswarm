@@ -1121,6 +1121,14 @@ const ModelSchema = StrictObject({
   // Ignored on other wire APIs. Default: unset (off).
   // Enable with: cache_breakpoints = "explicit"
   cache_breakpoints: Type.Optional(Type.Literal("explicit")),
+  // openai-completions / openai-responses: "required" sends `tool_choice:
+  // "required"` on every request whose tools include `no_reply` (chat sessions),
+  // so the model cannot end a turn with undelivered text instead of calling
+  // `send_message` or `no_reply`. Only for providers that accept the value with
+  // the member's reasoning setting; a provider that rejects it fails the request.
+  // "auto" restates the default (use it to switch off an inherited "required").
+  // Ignored on other wire APIs. Default: unset (the provider default, auto).
+  tool_choice: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("required")])),
   // Repetition guard (ARCHITECTURE.md §8a): abort an agent-loop attempt from this
   // model whose streamed output (text, thinking, or a tool call's arguments)
   // collapses into a loop — one unit of at most `max_period` characters repeated

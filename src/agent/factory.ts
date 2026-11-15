@@ -9,6 +9,7 @@ import type { AgentModelOverrides } from "./agent-model-overrides.js";
 import { dumpBuiltContext, CACHE_BOUNDARIES, estimateTokens, renderToolBlock, type BuiltContext, type ContextBuilder, type ToolBlockSummary, type ToolDefinitionLike } from "../context/index.js";
 import { makeBreakpointInjector } from "./cache-breakpoints.js";
 import { makePrefillInjector, makeDropReasoningInjector, wrapToolWithAnalysisStripping } from "./openai-prefill.js";
+import { makeToolChoiceInjector } from "./tool-choice.js";
 import type { ContextMessage } from "../context/builder.js";
 import type { SummaryCoveragePin } from "../context/builder.js";
 import type { AgentSessionRecord } from "./session-manager.js";
@@ -1281,8 +1282,8 @@ export class AgentSessionFactory {
         try {
           // Tokenize only the slice that the wire context actually carries: mirror
           // `transformContext`'s `.filter(isLiveRuntimeMessage)` so the running counter
-          // matches what is sent (chatEvents / text-only assistant turns are dropped on
-          // the wire) rather than over-counting them (#10). `seenMsgs` still advances by
+          // matches what is sent (chatEvents and failed / textless assistant turns are
+          // dropped on the wire) rather than over-counting them (#10). `seenMsgs` still advances by
           // the full observed length — a dropped message is permanently accounted as
           // "seen, contributes nothing", never re-tokenized on a later refresh.
           // Image blocks are charged flat, never as their base64 (see
@@ -2545,8 +2546,11 @@ export class AgentSessionFactory {
         const prefill = makePrefillInjector();
         const dropReasoning = makeDropReasoningInjector();
         const deferLoading = makeDeferLoadingInjector(() => declaredRef.set);
+        // Forced tool calls (`tool_choice = "required"` on the serving member):
+        // last, so it sees the tools every other injector settled on.
+        const toolChoice = makeToolChoiceInjector();
         return (payload: unknown, model: unknown) =>
-          deferLoading(dropReasoning(prefill(breakpoints(payload, model), model), model), model);
+          toolChoice(deferLoading(dropReasoning(prefill(breakpoints(payload, model), model), model), model), model);
       })(),
       steeringMode: "one-at-a-time",
       sessionId: session.timelineKey,
@@ -3512,7 +3516,18 @@ function isLiveRuntimeMessage(message: AgentMessage): boolean {
   if (typed.role === "toolResult") return true;
   if (typed.role === "user") return true;
   if (typed.role === "assistant") {
-    return Array.isArray(typed.content) && typed.content.some((block: any) => block?.type === "toolCall");
+    if (!Array.isArray(typed.content)) return false;
+    if (typed.content.some((block: any) => block?.type === "toolCall")) return true;
+    // A completed turn that ended in text without a call (a send-contract
+    // failure, or the literal NO_REPLY) stays on the wire: the corrective prompt
+    // that follows it refers to that text, and a model that is not shown what it
+    // wrote answers the prompt by writing the same kind of text again
+    // (ARCHITECTURE.md §8 "Forced completion"). A failed or aborted turn, and
+    // one with no visible text (thinking only, or empty), is still dropped.
+    if (typed.stopReason === "error" || typed.stopReason === "aborted") return false;
+    return typed.content.some(
+      (block: any) => block?.type === "text" && typeof block.text === "string" && block.text.trim().length > 0,
+    );
   }
   return false;
 }
@@ -3759,6 +3774,10 @@ export function createModelFromConfig(model: ModelConfig, contextWindow?: number
       prefillText: model.prefill?.enabled && model.prefill.text ? model.prefill.text : null,
       // When true, strip native thinking blocks from outgoing assistant history.
       dropReasoning: model.prefill?.enabled && model.prefill.drop_reasoning ? true : undefined,
+      // Forced tool calls on send-contract requests (src/agent/tool-choice.ts).
+      // Carried per serving member like the options above; "auto" and unset
+      // leave the provider default.
+      toolChoice: model.tool_choice === "required" ? "required" : undefined,
     },
   };
 }

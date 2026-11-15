@@ -42,10 +42,10 @@ export const FORCED_COMPLETION_PROMPTS: {
 } = {
   current: {
     not_sent:
-      "Your turn ended without sending a message. You must end every turn by either:\n" +
-      "- Calling send_message with your response, OR\n" +
-      "- Calling no_reply if you have nothing to say.\n\n" +
-      "Text you write outside of send_message is not visible to users.",
+      "Your last turn was not sent. Text you write is never delivered: nobody in the chat saw it.\n" +
+      "Deliver your reply now by calling the send_message tool. Its message argument is the reply text only: " +
+      "no sender or time prefix, no <message> tag.\n" +
+      "Call no_reply instead only if you decide to stay silent.",
     sent_not_final:
       "You already sent a message but your turn did not end cleanly. Either:\n" +
       "- Call send_message again with your follow-up and final=true to end your turn, OR\n" +
@@ -83,6 +83,16 @@ export const FORCED_COMPLETION_PROMPTS: {
         "You already sent a message but your turn did not end cleanly. Either:\n" +
         "- Call send_message again with your follow-up and final=true to end your turn, OR\n" +
         "- Output exactly NO_REPLY if you have nothing more to say.\n\n" +
+        "Text you write outside of send_message is not visible to users.",
+    },
+    // `no_reply` as a tool, sent while a text-only failed turn was still dropped
+    // from the request (the model never saw the text the prompt was about).
+    {
+      variant: "not_sent",
+      text:
+        "Your turn ended without sending a message. You must end every turn by either:\n" +
+        "- Calling send_message with your response, OR\n" +
+        "- Calling no_reply if you have nothing to say.\n\n" +
         "Text you write outside of send_message is not visible to users.",
     },
   ],

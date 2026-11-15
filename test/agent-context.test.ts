@@ -82,6 +82,27 @@ test("agent context keeps timeline base and preserves live runtime messages", ()
   );
 });
 
+test("a completed text-only assistant turn stays on the wire; failed and textless ones do not", () => {
+  const built = { messages: [], tokenEstimate: 0, compactTokens: 0, richTokens: 0, imageBlocks: [] } as unknown as BuiltContext;
+  const asst = (content: unknown[], stopReason: string): AgentMessage =>
+    ({ role: "assistant", content, stopReason, timestamp: 1 }) as unknown as AgentMessage;
+  const failedEnding = asst([{ type: "thinking", thinking: "plan" }, { type: "text", text: "hello there" }], "stop");
+  const nudge: AgentMessage = { role: "user", content: "not sent", timestamp: 2 };
+  const messages = buildAgentContextMessages(built, [
+    failedEnding,
+    nudge,
+    asst([{ type: "thinking", thinking: "only thinking" }], "stop"),
+    asst([{ type: "text", text: "   " }], "stop"),
+    asst([{ type: "text", text: "partial" }], "error"),
+    asst([{ type: "text", text: "partial" }], "aborted"),
+    asst([{ type: "toolCall", id: "c1", name: "send_message", arguments: {} }], "toolUse"),
+  ]);
+  assert.equal(messages.length, 3);
+  assert.equal(messages[0], failedEnding);
+  assert.equal(messages[1], nudge);
+  assert.equal((messages[2] as any).stopReason, "toolUse");
+});
+
 test("summary layer renders as a user turn ahead of chat and trigger", () => {
   const built: BuiltContext = {
     messages: [

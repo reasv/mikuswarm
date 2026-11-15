@@ -293,11 +293,16 @@ test("forkSession: nothing to discard throws and changes nothing", async () => {
 // --- factory-side re-derivation ---------------------------------------------
 
 test("rewindRunningContext takes the counted discarded share and unloaded tools back out", () => {
-  const discarded = [text("a"), text("b"), asst([call("r1", "read_messages")]), res("r1", "read_messages")];
+  const discarded = [
+    asst([{ type: "thinking", thinking: "a" }], { stopReason: "stop" }),
+    asst([{ type: "text", text: "b" }], { stopReason: "error" }),
+    asst([call("r1", "read_messages")]),
+    res("r1", "read_messages"),
+  ];
   const counter = { running: 1000, seenMsgs: 6, cachedAtLast: 900 };
-  // seenMsgs 6, fork 3 → the first three discarded messages were counted; text-only
-  // assistant turns are not live runtime messages (never on the wire), so only the
-  // tool-call message counts here.
+  // seenMsgs 6, fork 3 → the first three discarded messages were counted; a textless
+  // assistant turn and a failed one are not live runtime messages (never on the
+  // wire), so only the tool-call message counts here.
   const seen: AgentMessage[][] = [];
   rewindRunningContext(counter, { forkIndex: 3, discarded }, 50, (slice) => {
     seen.push(slice);

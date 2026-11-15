@@ -25,6 +25,11 @@ Unreleased section; it is not part of any release's notes.
 
 ### Added
 
+- **Forced tool calls per model**: `[models.<name>].tool_choice = "required"` sends
+  `tool_choice: "required"` on every chat-session request the model serves, so it
+  cannot end a turn with undelivered text instead of calling `send_message` or
+  `no_reply`. For `openai-completions` and `openai-responses` models whose provider
+  accepts the value. Default unset.
 - **User avatars**: a new `avatar` tool (behind a new `avatars` skill, also listed
   in `media` and `channel-ops`) views, saves, or captions/asks about one or many
   users' profile pictures on Matrix and Discord. Every avatar is saved under
@@ -66,6 +71,13 @@ Unreleased section; it is not part of any release's notes.
 
 ### Fixed
 
+- **Send-contract nudges now show the model its failed turn.** When a model ended a
+  turn with text instead of calling `send_message`, that turn was left out of the
+  next request, so the corrective prompt referred to output the model could not see
+  and it often wrote the same kind of text again (several nudges, then a redo or a
+  lost reply). The failed turn now stays in the request and the prompt is reworded;
+  in replays of stored sessions the nudge went from failing about 38% of the time
+  to 0%.
 - **Media is recognized by its content, not its URL or file extension**:
   `read_image` now takes an image URL directly and reads extensionless CDN links
   (`…/media/<id>?format=jpg&name=orig`) and files saved from them
