@@ -1071,6 +1071,10 @@ export function withRequestRetry(
                 }
                 if (decision === "reselect") {
                   budgetReselects++;
+                  // The capped turn spent the clock generating (budget-immune), so the
+                  // re-drive gets a fresh wall-clock budget, as after a repetition trip;
+                  // an expired one would abort it before admission.
+                  armBudget();
                   tapDiscarded(attempt + 1, "budget-capped turn re-driven on a cheaper model");
                   continue; // re-issue with the re-selected model; truncated content dropped
                 }

@@ -194,6 +194,36 @@ test("withRequestRetry: §5.4 re-drives a budget-capped length turn — discards
   assert.equal(hasTruncated, false, "truncated content discarded");
 });
 
+test("withRequestRetry: §5.4 re-drive after a capped turn that outlived the budget gets a fresh budget", async () => {
+  // Request 1 produces tokens (budget-immune) and runs past maxWaitMs before its
+  // length stop; the re-drive must not start with the expired budget's abort.
+  let calls = 0;
+  let secondAbortedAtStart: boolean | undefined;
+  const fn: StreamFn = (_model, _context, streamOptions) => {
+    calls += 1;
+    const signal = (streamOptions as { signal?: AbortSignal } | undefined)?.signal;
+    if (calls === 1) {
+      return (async function* () {
+        yield startEvent();
+        yield textDeltaEvent("truncated…");
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        yield lengthDone("truncated…");
+      })() as unknown as AssistantMessageEventStream;
+    }
+    secondAbortedAtStart = signal?.aborted === true;
+    return secondAbortedAtStart
+      ? scriptedStream([errorEvent("LLM scheduler wait aborted", "aborted")])
+      : scriptedStream([startEvent(), textDeltaEvent("full answer"), doneEvent()]);
+  };
+  const wrapped = withRequestRetry(fn, { maxWaitMs: 20, ...FAST }, { onBudgetTruncation: () => "reselect" });
+  const events = await drain(wrapped(MODEL, CONTEXT, undefined));
+  assert.equal(calls, 2, "re-issued once");
+  assert.equal(secondAbortedAtStart, false, "the re-drive's signal is live at dispatch");
+  const terminal = events[events.length - 1] as Extract<AssistantMessageEvent, { type: "done" }>;
+  assert.equal(terminal.type, "done");
+  assert.equal(terminal.reason, "stop", "delivers the re-driven turn");
+});
+
 test("withRequestRetry: §5.4 accepts the truncated turn at the floor (hook declines)", async () => {
   const { fn, calls } = scriptedBase([{ events: [startEvent(), lengthDone("x")] }]);
   const wrapped = withRequestRetry(fn, { ...FAST }, { onBudgetTruncation: () => "accept" });
