@@ -51,6 +51,10 @@ RUN corepack enable && corepack prepare pnpm@10.11.0 --activate
 COPY package.json pnpm-lock.yaml ./
 # pnpm.patchedDependencies (package.json) are applied at install time from ./patches.
 COPY patches ./patches
+# onnxruntime-node's postinstall also fetches its optional CUDA execution
+# provider from GitHub; the image only runs ONNX on the CPU, and that download
+# has started returning 404 for 1.21.0, so skip it.
+ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 RUN pnpm install --frozen-lockfile
 
 # Build the Rust NAPI matrix module → /app/npm (needs rust-toolchain.toml at the
