@@ -69,6 +69,12 @@ Unreleased section; it is not part of any release's notes.
   same text as before. Existing workspaces pick up the new templates through the
   usual reconcile rules (unmodified copies update, edited ones get a drift notice).
 
+### Changed
+
+- **Container tool versions**: yt-dlp 2026.07.04 → 2026.11.23 in the agent and sandbox
+  images (YouTube and other extractor fixes), and Node 24.22.1 → 24.23.0 in the agent,
+  console and sandbox images.
+
 ### Fixed
 
 - **Send-contract nudges now show the model its failed turn.** When a model ended a

@@ -16,13 +16,13 @@
 # Bump this ARG to update; the default is the pinned known-good release.
 # The SHA256 is the official yt-dlp_linux digest from the release's
 # SHA2-256SUMS file — bump both ARGs together (supply-chain integrity).
-ARG YT_DLP_VERSION=2026.07.04
-ARG YT_DLP_SHA256=6bbb3d314cde4febe36e5fa1d55462e29c974f63444e707871834f6d8cc210ae
+ARG YT_DLP_VERSION=2026.11.23
+ARG YT_DLP_SHA256=249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d
 
 # -----------------------------------------------------------------------------
 # Builder — toolchains + compile native artifacts. None of this ships to runtime.
 # -----------------------------------------------------------------------------
-FROM node:24.22.1-trixie AS builder
+FROM node:24.23.0-trixie AS builder
 
 ENV PATH=/root/.cargo/bin:$PATH
 WORKDIR /app
@@ -97,7 +97,7 @@ RUN apt-get update \
 # -----------------------------------------------------------------------------
 # Runtime — slim base + only what the agent needs at run time.
 # -----------------------------------------------------------------------------
-FROM node:24.22.1-trixie-slim AS runtime
+FROM node:24.23.0-trixie-slim AS runtime
 
 ENV NODE_ENV=production
 WORKDIR /app
