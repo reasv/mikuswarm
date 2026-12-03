@@ -634,6 +634,13 @@ export class MemoryRetrievalPipeline {
         pool.sort((a, b) => b.rerank! - a.rerank!);
         for (const c of pool.slice(cfg.rerank.topN)) itemStage.set(c.chunk.contentHash, "cut_rerank");
         pool = pool.slice(0, cfg.rerank.topN);
+        // The serving provider's judge floor: what it scored below it, or left
+        // unscored (-Infinity), never reaches the judge.
+        const judgeFloor = cfg.rerank.providers[res.provider.name]?.judgeMinScore;
+        if (judgeFloor !== undefined) {
+          for (const c of pool) if (!(c.rerank! >= judgeFloor)) itemStage.set(c.chunk.contentHash, "cut_rerank");
+          pool = pool.filter((c) => c.rerank! >= judgeFloor);
+        }
         for (const c of toScore) if (c.rerank === -Infinity) c.rerank = undefined;
         report.stages.rerank = { status: "ok", provider: res.provider.name, ms: this.now() - t0 };
       } catch (error) {

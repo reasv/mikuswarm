@@ -25,6 +25,11 @@ Unreleased section; it is not part of any release's notes.
 
 ### Added
 
+- **Re-ranker floor before the memory judge**: `[retrieval.rerank.providers.<name>].judge_min_score`
+  cuts the ranked passages that provider scores below it before they reach the `memory`
+  decision point, so the decision model is not paid to reject passages the cross-encoder
+  already ranks as unrelated. Unset (the default) keeps today's behaviour.
+
 - **Forced tool calls per model**: `[models.<name>].tool_choice = "required"` sends
   `tool_choice: "required"` on every chat-session request the model serves, so it
   cannot end a turn with undelivered text instead of calling `send_message` or

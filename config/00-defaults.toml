@@ -1117,7 +1117,9 @@ dim = 384
 # zdr = true or self_hosted = true; kind = "local" runs an ONNX cross-encoder in
 # process (weights from a Hugging Face repo, cached under the data dir, loaded in
 # the background; no built-in default model is shipped yet). min_score is that
-# provider's calibrated cutoff (used when the decision chain is down).
+# provider's calibrated cutoff (used when the decision chain is down). judge_min_score
+# (unset by default) cuts the passages that provider scores below it before
+# the decision model judges them.
 [retrieval.rerank]
 enabled = false
 top_n = 8                         # survivors passed to the decision model
@@ -1133,6 +1135,7 @@ query_max_chars = 1200            # the query is clipped to this
 # model = "..."
 # self_hosted = true
 # min_score = 0.3
+# judge_min_score = 0.01
 # [retrieval.rerank.providers.cpu]
 # kind = "local"
 # model = "<hf-org>/<onnx-reranker-repo>"

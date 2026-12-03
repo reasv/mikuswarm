@@ -88,7 +88,7 @@ async function withStack(
     decisionsConfig?: Record<string, unknown>;
     filters?: Record<string, unknown>;
     auto?: Record<string, unknown>;
-    rerank?: { minScore: number; score: (doc: string) => number; query?: "request" | "conversation"; queries?: string[]; maxDocuments?: number; seen?: string[][] };
+    rerank?: { minScore: number; judgeMinScore?: number; score: (doc: string) => number; query?: "request" | "conversation"; queries?: string[]; maxDocuments?: number; seen?: string[][] };
     /** Extra `[models.*]` blocks (e.g. a separate filter model). */
     models?: Record<string, unknown>;
     /** A fake late stage (built with the store); turns `late.enabled` on. */
@@ -112,7 +112,7 @@ async function withStack(
     // The suite covers judge_mode "filter"; order-mode tests opt in.
     auto: { judge_mode: "filter", ...(opts.auto ?? {}) },
     ...(opts.rerank
-      ? { rerank: { enabled: true, chain: ["fake"], ...(opts.rerank.query ? { query: opts.rerank.query } : {}), providers: { fake: { kind: "remote", endpoint: "http://rerank.invalid", zdr: true, min_score: opts.rerank.minScore, ...(opts.rerank.maxDocuments ? { max_documents: opts.rerank.maxDocuments } : {}) } } } }
+      ? { rerank: { enabled: true, chain: ["fake"], ...(opts.rerank.query ? { query: opts.rerank.query } : {}), providers: { fake: { kind: "remote", endpoint: "http://rerank.invalid", zdr: true, min_score: opts.rerank.minScore, ...(opts.rerank.judgeMinScore !== undefined ? { judge_min_score: opts.rerank.judgeMinScore } : {}), ...(opts.rerank.maxDocuments ? { max_documents: opts.rerank.maxDocuments } : {}) } } } }
       : {}),
   } as any);
   const indexer = new MemoryIndexer({ storage, workspaceRoot, config, tokenizer: new GptTokenizer() });
@@ -562,6 +562,26 @@ test("order mode: judged-relevant first, then the cross-encoder order; only neit
     const kept = r.items.filter((i) => i.stage === "kept");
     assert.deepEqual(kept.map((i) => i.selectedBy).sort(), ["judge", "order", "order"]);
   });
+});
+
+test("judge floor: passages the cross-encoder scores below judge_min_score never reach the judge", async () => {
+  const files = {
+    "2026-05-22.md":
+      block("2026-05-22", "09:00", "kitchen", "KEEP RR90 the pancake recipe needs buttermilk, we decided.") +
+      block("2026-05-22", "10:00", "kitchen", "KEEP RR03 pancake recipe decided pancake recipe again."),
+  };
+  for (const [floor, judged] of [[undefined, 2], [0.1, 1]] as const) {
+    await withStack(files, { rerank: { minScore: 0.5, score: rrScore, ...(floor !== undefined ? { judgeMinScore: floor } : {}) } }, async ({ pipeline }) => {
+      const plan = await pipeline.plan(input());
+      const r = plan.report;
+      assert.equal(r.stages.rerank?.status, "ok");
+      const low = r.items.find((i) => i.rerank === 0.03)!;
+      const sentToJudge = r.items.filter((i) => i.stage === "kept" || i.stage === "dropped");
+      assert.equal(sentToJudge.length, judged);
+      if (floor !== undefined) assert.equal(low.stage, "cut_rerank");
+      assert.ok(plan.block!.includes("buttermilk"));
+    });
+  }
 });
 
 test("order mode: no passage judged relevant still shows the participant's memories", async () => {

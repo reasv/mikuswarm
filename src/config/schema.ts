@@ -329,6 +329,11 @@ const RetrievalModelProviderSchema = StrictObject({
   max_documents: Type.Optional(Type.Integer({ minimum: 1, maximum: 10_000 })),
   // Calibrated cutoff of THIS provider's scores (scores differ across models).
   min_score: Type.Optional(Type.Number()),
+  // Re-rankers: a ranked passage this provider scores below this (or leaves
+  // unscored) is cut before the memory judge, so the decision model is not paid
+  // to reject what the cross-encoder already ranks as unrelated. Person-cued
+  // passages are never cut by it. Unset = no floor.
+  judge_min_score: Type.Optional(Type.Number()),
   // local: a directory holding the model files instead of a download.
   model_dir: Type.Optional(Type.String({ minLength: 1 })),
   // local: pin the Hugging Face download to this commit (40 hex chars); unset = main.

@@ -173,6 +173,8 @@ export interface ResolvedModelProvider {
   /** Re-rankers: the most ranked candidates this member scores (recall order); unset = all. */
   maxDocuments?: number;
   minScore?: number;
+  /** Re-rankers: ranked passages scored below this (or unscored) are cut before the memory judge; unset = no floor. */
+  judgeMinScore?: number;
   modelDir?: string;
   /** local: the pinned Hugging Face revision (a commit) of a downloaded model. */
   revision?: string;
@@ -301,6 +303,7 @@ function resolveProviders(
       timeoutMs: p.timeout_ms,
       ...(p.max_documents !== undefined ? { maxDocuments: p.max_documents } : {}),
       minScore: p.min_score,
+      ...(p.judge_min_score !== undefined ? { judgeMinScore: p.judge_min_score } : {}),
       modelDir: p.model_dir,
       revision: p.revision,
       sha256: p.sha256,
