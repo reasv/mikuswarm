@@ -2024,6 +2024,8 @@ Eligible YouTube URLs are stripped from `filteredBody` so the Synapse/scraper st
 
 Common flags on every run: `--no-playlist`, `--proxy <network.http_proxy_url>` (when set — yt-dlp does **not** ride `FetchClient`/`guardedFetch`, so the proxy must be passed explicitly; this is the one egress path in the app that bypasses the shared fetch stack, confined to YouTube URLs by the §7e partition), `--socket-timeout 30`, `--cookies <file>` (when `[youtube].cookies_file` is set). Stderr is bounded (8192 bytes, tail-trimmed) and surfaced in error messages — yt-dlp's error text ("Video unavailable", geo errors, age-restriction messages) is exactly what the agent should see.
 
+Each subprocess is spawned in its own POSIX process group (`detached: true`) and tracked until exit. When the per-subprocess wall-clock timeout (`[youtube].timeout_ms`, default 120 000 ms) fires, the wrapper sends `SIGKILL` to the entire process group (`process.kill(-pid, "SIGKILL")`) so standalone PyInstaller bootloaders, inner Python workers, and `ffmpeg` grandchildren are all terminated together; a short post-kill grace timer (`500 ms`) forcibly destroys stdio streams and rejects if an escaped descendant still holds pipes open, guaranteeing the semaphore slot is always released. Failed/timed-out `download()` calls also remove leftover `<outPath>.part` / `<outPath>.ytdl` files on a best-effort basis.
+
 A module-level semaphore caps concurrent yt-dlp subprocesses at `[youtube].concurrency` (default 2) across all callers.
 
 ### Graceful degradation

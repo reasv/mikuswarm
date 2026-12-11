@@ -251,6 +251,32 @@ process.exit(1);
   }
 });
 
+test("probe: honors clean exit 0 if event loop was stalled past timeout", async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "miku-yttest-"));
+  try {
+    const bin = await makeFakeYtDlp(
+      tmpDir,
+      `process.stdout.write(${JSON.stringify(buildDumpJson())});`,
+    );
+    configureYtDlp({ ytDlpPath: bin, timeoutMs: 150 });
+
+    const p = probe("dQw4w9WgXcY");
+    // Let the subprocess spawn (microtask for Semaphore.acquire()), then block
+    // the event loop past timeoutMs while the child exits 0 in the OS.
+    await Promise.resolve();
+    const until = Date.now() + 450;
+    while (Date.now() < until) {
+      // busy-wait to simulate synchronous startup work blocking libuv
+    }
+
+    const meta = await p;
+    assert.equal(meta.id, "dQw4w9WgXcY");
+  } finally {
+    resetYtDlpConfig();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("probe: throws on timeout and includes timeout message", async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), "miku-yttest-"));
   try {
@@ -266,6 +292,179 @@ test("probe: throws on timeout and includes timeout message", async () => {
         return true;
       },
     );
+  } finally {
+    resetYtDlpConfig();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("probe: timeout kills child/grandchild holding stdio open and releases semaphore", async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "miku-yttest-"));
+  const grandchildPidFile = join(tmpDir, "grandchild.pid");
+  let grandchildPid: number | undefined;
+  try {
+    // Mimics PyInstaller yt-dlp -> ffmpeg: parent forks a long-lived child
+    // that inherits stdout/stderr pipes. Without process-group kill, killing
+    // only the parent leaves the descendant alive holding stdio open and
+    // stalls `child.on("close")` (and the semaphore) until the descendant dies.
+    const hangBin = await makeFakeYtDlp(
+      tmpDir,
+      `
+const { spawn } = require('child_process');
+const fs = require('fs');
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+  stdio: ['ignore', 'inherit', 'inherit'],
+});
+fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(child.pid));
+setTimeout(() => {}, 60000);
+`,
+    );
+    configureYtDlp({ ytDlpPath: hangBin, timeoutMs: 250, concurrency: 1 });
+
+    const start = Date.now();
+    await assert.rejects(
+      () => probe("dQw4w9WgXcY"),
+      (err: Error) => {
+        assert.ok(err.message.includes("timed out"), `unexpected: ${err.message}`);
+        return true;
+      },
+    );
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 2000, `timeout should settle promptly, took ${elapsed}ms`);
+
+    const pidText = await readFile(grandchildPidFile, "utf8");
+    grandchildPid = Number.parseInt(pidText.trim(), 10);
+    assert.ok(Number.isFinite(grandchildPid) && grandchildPid > 0, `bad pid: ${pidText}`);
+
+    // Descendant must be dead (give the kernel a brief tick to reap SIGKILL).
+    let alive = true;
+    for (let i = 0; i < 20; i++) {
+      try {
+        process.kill(grandchildPid, 0);
+        await new Promise((r) => setTimeout(r, 25));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(alive, false, `descendant pid ${grandchildPid} should have been killed`);
+
+    // Semaphore slot (concurrency=1) must be free for a subsequent call.
+    // Overwrite the fake binary in place so we test the SAME semaphore instance
+    // without calling configureYtDlp() again.
+    await writeFile(
+      hangBin,
+      `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(buildDumpJson())});\n`,
+      { mode: 0o755 },
+    );
+    const meta = await Promise.race([
+      probe("dQw4w9WgXcY"),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("semaphore slot leaked after timeout")), 1500),
+      ),
+    ]);
+    assert.equal(meta.id, "dQw4w9WgXcY");
+  } finally {
+    if (grandchildPid != null) {
+      try {
+        process.kill(grandchildPid, "SIGKILL");
+      } catch {
+        // Already dead.
+      }
+    }
+    resetYtDlpConfig();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("probe: timeout settles via grace timer even if an escaped descendant holds stdio open", async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "miku-yttest-"));
+  const escapedPidFile = join(tmpDir, "escaped.pid");
+  let escapedPid: number | undefined;
+  try {
+    // Spawn a detached grandchild (new session/pgrp) that still inherits stdout/stderr.
+    // Even though process.kill(-child.pid) cannot reach it, the post-kill grace
+    // timer must destroy stdio, reject promptly, and release the semaphore.
+    const hangBin = await makeFakeYtDlp(
+      tmpDir,
+      `
+const { spawn } = require('child_process');
+const fs = require('fs');
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+  detached: true,
+  stdio: ['ignore', 'inherit', 'inherit'],
+});
+fs.writeFileSync(${JSON.stringify(escapedPidFile)}, String(child.pid));
+child.unref();
+setTimeout(() => {}, 60000);
+`,
+    );
+    configureYtDlp({ ytDlpPath: hangBin, timeoutMs: 200, concurrency: 1 });
+
+    const start = Date.now();
+    await assert.rejects(
+      () => probe("dQw4w9WgXcY"),
+      (err: Error) => {
+        assert.ok(err.message.includes("timed out"), `unexpected: ${err.message}`);
+        return true;
+      },
+    );
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 2500, `escaped-descendant timeout took too long: ${elapsed}ms`);
+
+    const pidText = await readFile(escapedPidFile, "utf8");
+    escapedPid = Number.parseInt(pidText.trim(), 10);
+
+    // Semaphore slot must still have been released.
+    await writeFile(
+      hangBin,
+      `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(buildDumpJson())});\n`,
+      { mode: 0o755 },
+    );
+    const meta = await Promise.race([
+      probe("dQw4w9WgXcY"),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("semaphore slot leaked after grace-timer reject")), 1500),
+      ),
+    ]);
+    assert.equal(meta.id, "dQw4w9WgXcY");
+  } finally {
+    if (escapedPid != null && Number.isFinite(escapedPid)) {
+      try {
+        process.kill(escapedPid, "SIGKILL");
+      } catch {
+        // Already dead.
+      }
+    }
+    resetYtDlpConfig();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("download: removes leftover .part and .ytdl files on timeout/failure", async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "miku-yttest-"));
+  try {
+    const outPath = join(tmpDir, "clip.mp4");
+    const script = `
+const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(`${outPath}.part`)}, "partial-bytes");
+fs.writeFileSync(${JSON.stringify(`${outPath}.ytdl`)}, "state");
+setTimeout(() => {}, 60000);
+`;
+    const bin = await makeFakeYtDlp(tmpDir, script);
+    configureYtDlp({ ytDlpPath: bin, timeoutMs: 200 });
+
+    await assert.rejects(
+      () => download("dQw4w9WgXcY", { outPath }),
+      (err: Error) => {
+        assert.ok(err.message.includes("timed out"), `unexpected: ${err.message}`);
+        return true;
+      },
+    );
+
+    const { access } = await import("node:fs/promises");
+    await assert.rejects(() => access(`${outPath}.part`), "expected .part to be removed");
+    await assert.rejects(() => access(`${outPath}.ytdl`), "expected .ytdl to be removed");
   } finally {
     resetYtDlpConfig();
     await rm(tmpDir, { recursive: true, force: true });

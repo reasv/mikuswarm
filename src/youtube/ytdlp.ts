@@ -23,7 +23,7 @@
  * Does NOT wire anything — the caller decides what to do on failure.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
@@ -123,6 +123,49 @@ let _semaphore = new Semaphore(DEFAULT_CONFIG.concurrency);
  *  blows memory. */
 const STDERR_CAP_BYTES = 8_192;
 
+/**
+ * Grace window after SIGKILLing the process group on timeout before forcibly
+ * destroying stdio streams and rejecting. Normally SIGKILL terminates every
+ * descendant in the group within milliseconds and `close` fires promptly; this
+ * fallback guarantees the timeout stays strictly bounded (and the semaphore
+ * slot is always released) even if an escaped descendant still holds stdio open.
+ */
+const KILL_GRACE_MS = 500;
+
+const _activeChildren = new Set<ChildProcess>();
+
+/**
+ * Terminate the spawned subprocess AND every descendant it forked.
+ *
+ * Standalone yt-dlp binaries (PyInstaller one-file executables) fork an inner
+ * Python process, and `--download-sections` / postprocessing fork `ffmpeg` as
+ * a grandchild. Killing only `child.pid` leaves those descendants alive and
+ * holding the stdout/stderr pipes open, so `child.on("close")` never fires.
+ * On POSIX we spawn with `detached: true` so `child.pid` leads its own process
+ * group and `process.kill(-child.pid, signal)` terminates the whole tree.
+ */
+function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== "win32" && child.pid != null) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Group may already have exited (ESRCH); fall through to direct kill.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Already exited.
+  }
+}
+
+process.on("exit", () => {
+  for (const child of _activeChildren) {
+    killProcessTree(child, "SIGKILL");
+  }
+});
+
 interface RunResult {
   stdout: string;
   stderr: string;
@@ -153,16 +196,35 @@ function _runProcess(
   return new Promise((resolve, reject) => {
     const timeoutMs = opts?.timeoutMs ?? _config.timeoutMs;
     let timedOut = false;
+    let settled = false;
+    let forceCloseTimer: ReturnType<typeof setTimeout> | undefined;
 
     const child = spawn(binary, args, {
       cwd: opts?.cwd,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
+    _activeChildren.add(child);
 
-    // Enforce hard wall-clock timeout.
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (forceCloseTimer) clearTimeout(forceCloseTimer);
+      fn();
+    };
+
+    // Enforce hard wall-clock timeout across the entire process group.
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      killProcessTree(child, "SIGKILL");
+      forceCloseTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        _activeChildren.delete(child);
+        finish(() => reject(new Error(`yt-dlp timed out after ${timeoutMs}ms`)));
+      }, KILL_GRACE_MS);
+      forceCloseTimer.unref();
     }, timeoutMs);
 
     const stdoutChunks: Buffer[] = [];
@@ -194,28 +256,38 @@ function _runProcess(
     });
 
     child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
+      _activeChildren.delete(child);
+      finish(() => reject(err));
     });
 
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      const exitCode = code ?? 1;
+    child.on("close", (code, signal) => {
+      _activeChildren.delete(child);
+      finish(() => {
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+        const stderr = Buffer.concat(stderrChunks).toString("utf8");
+        const exitCode = code ?? 1;
 
-      if (timedOut) {
-        reject(new Error(`yt-dlp timed out after ${timeoutMs}ms`));
-        return;
-      }
+        // If the subprocess already exited cleanly before our timeout SIGKILL
+        // landed (e.g. the event loop was blocked by synchronous startup work
+        // while `yt-dlp --version` finished), honor the successful exit.
+        if (code === 0 && signal === null) {
+          resolve({ stdout, stderr, code: 0 });
+          return;
+        }
 
-      if (exitCode !== 0) {
-        const msg = stderr.trim().slice(-2_048) || `yt-dlp exited with code ${exitCode}`;
-        reject(new Error(msg));
-        return;
-      }
+        if (timedOut) {
+          reject(new Error(`yt-dlp timed out after ${timeoutMs}ms`));
+          return;
+        }
 
-      resolve({ stdout, stderr, code: exitCode });
+        if (exitCode !== 0) {
+          const msg = stderr.trim().slice(-2_048) || `yt-dlp exited with code ${exitCode}`;
+          reject(new Error(msg));
+          return;
+        }
+
+        resolve({ stdout, stderr, code: exitCode });
+      });
     });
   });
 }
@@ -654,7 +726,15 @@ export async function download(
 
   args.push(videoUrl(videoId));
 
-  await runYtDlp(args);
+  try {
+    await runYtDlp(args);
+  } catch (err) {
+    // Best-effort cleanup of partial download files left behind when yt-dlp
+    // fails or is killed mid-download (e.g. `<outPath>.part`, `<outPath>.ytdl`).
+    await rm(`${opts.outPath}.part`, { force: true }).catch(() => {});
+    await rm(`${opts.outPath}.ytdl`, { force: true }).catch(() => {});
+    throw err;
+  }
 
   return { path: opts.outPath };
 }
