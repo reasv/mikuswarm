@@ -23,18 +23,24 @@ fresh, empty Unreleased section above it. Keep this guidance comment in the
 Unreleased section; it is not part of any release's notes.
 -->
 
+## [v0.6.0] - 2026-12-12
+
 ### Added
 
 - **Re-ranker floor before the memory judge**: `[retrieval.rerank.providers.<name>].judge_min_score`
   cuts the ranked passages that provider scores below it before they reach the `memory`
   decision point, so the decision model is not paid to reject passages the cross-encoder
   already ranks as unrelated. Unset (the default) keeps today's behaviour.
-
 - **Forced tool calls per model**: `[models.<name>].tool_choice = "required"` sends
   `tool_choice: "required"` on every chat-session request the model serves, so it
   cannot end a turn with undelivered text instead of calling `send_message` or
   `no_reply`. For `openai-completions` and `openai-responses` models whose provider
   accepts the value. Default unset.
+- **GPU passthrough for sandbox containers**: `[sandbox].gpus` passes
+  `--gpus <value>` (for example `"all"`, `"1"`, or `"device=0"`) to `docker create`
+  so sandbox commands can use host GPUs. Default unset (no GPU); requires the
+  NVIDIA Container Toolkit on the daemon host and applies at container creation
+  time (remove the existing sandbox container to apply a change).
 - **User avatars**: a new `avatar` tool (behind a new `avatars` skill, also listed
   in `media` and `channel-ops`) views, saves, or captions/asks about one or many
   users' profile pictures on Matrix and Discord. Every avatar is saved under
@@ -73,67 +79,6 @@ Unreleased section; it is not part of any release's notes.
   to write `:shortcode:` emoji, react, upload media or send HTML; Matrix renders the
   same text as before. Existing workspaces pick up the new templates through the
   usual reconcile rules (unmodified copies update, edited ones get a drift notice).
-
-### Changed
-
-- **Container tool versions**: yt-dlp 2026.07.04 → 2026.11.23 in the agent and sandbox
-  images (YouTube and other extractor fixes), and Node 24.22.1 → 24.23.0 in the agent,
-  console and sandbox images.
-
-### Fixed
-
-- **Send-contract nudges now show the model its failed turn.** When a model ended a
-  turn with text instead of calling `send_message`, that turn was left out of the
-  next request, so the corrective prompt referred to output the model could not see
-  and it often wrote the same kind of text again (several nudges, then a redo or a
-  lost reply). The failed turn now stays in the request and the prompt is reworded;
-  in replays of stored sessions the nudge went from failing about 38% of the time
-  to 0%.
-- **Media is recognized by its content, not its URL or file extension**:
-  `read_image` now takes an image URL directly and reads extensionless CDN links
-  (`…/media/<id>?format=jpg&name=orig`) and files saved from them
-  (`photo.jpg:orig`), which it used to reject as an "unsupported image format".
-  It also re-compresses a large image to fit the model's limit instead of
-  refusing it. `media`, `send_message` attachments, image-generation and
-  `x_search` reference images, and linked media in messages are typed the same
-  way: by the file's bytes, then the server's Content-Type, with the extension
-  only as a last hint. A URL that turns out to be a web page is dropped after its
-  first few KB with an error saying what it is, instead of being downloaded or
-  sent as a broken image.
-- **Link previews on IRC and Discord**: the built-in page previewer (used where
-  the chat platform supplies none) no longer fails on pages larger than 128 KB,
-  which covered most real sites; it reads the page head and falls back to the
-  page `<title>` and description when there are no Open Graph tags. A link that
-  serves an image, video or audio file without looking like one is now
-  downloaded and captioned as linked media.
-- **Trigger media captioned on Discord and IRC**: a trigger message's media (its
-  attachments, images linked in its text, and link-preview media such as an X
-  post's photos) is now captioned and shown to the model as image blocks on every
-  chat platform. Only Matrix triggers got this before; on Discord and IRC the
-  trigger group was never saved, so their media stayed uncaptioned. Expect caption
-  spend on Discord and IRC triggers that carry media.
-- **Danbooru behind a Cloudflare challenge**: when Cloudflare challenges the
-  server's egress address (common on VPN and datacenter exits), the `danbooru` tool
-  now says so, and that retrying will not help, instead of returning an
-  `HTTP 403` error that quoted the challenge page's HTML.
-- **Images shown to the model when the trigger also carries other media**: the
-  image-block cascade now picks the first tier with a usable image. A voice note,
-  a video, a failed download, a missing file or an image that will not decode no
-  longer hides the images further down the cascade, such as the photo of a linked
-  X post or a linked image on the same message.
-- **Caption fallovers are logged**: a caption attempt that fails or times out and
-  falls over to the next model logs `llm_request_attempt_failed` (member, wire
-  model, status, elapsed time, the member tried next), and the member that then
-  serves logs `llm_request_fallover_served`. `image_generate`, `x_search` and
-  remote embeddings log their fallovers the same way. A caption request abandoned
-  at its timeout logs `caption_attempt_abandoned` and is recorded as an estimated
-  `caption` usage row, since the provider may still bill it.
-  `[captioning.image].timeout_ms` is now applied (it was accepted but ignored).
-
-## [v0.6.0] - 2026-10-22
-
-### Added
-
 - **Failure groups** (`[models.<name>].failure_group`, optional
   `[failure_groups.<name>]`): models that share an upstream fail together. Once one
   member of a group fails a request (a stall, its attempts used up on environmental
@@ -265,7 +210,8 @@ Unreleased section; it is not part of any release's notes.
   EmbeddingGemma) their prompts; they key the index, so changing one re-embeds.
 - Retrieval observability: a `memory_retrieval` log line per build, per-build rows
   with every candidate's fate (shown as a retrieval card in the console's session
-  view, with the items the fallback rule chose marked; written once the build's kickoff
+  view, with the items the fallback rule chose marked and per-block filter-only
+  calls folded into the build card or one group per surface; written once the build's kickoff
   is sent, or as aborted when the build was cancelled or redone first, and only shown
   builds count in the stats; kept for `[retrieval].retrievals_retention_days`, 90 by
   default, pruned in small batches), the follow-up rate (sessions
@@ -627,6 +573,10 @@ Unreleased section; it is not part of any release's notes.
 
 ### Changed
 
+- **Container tool versions**: the agent, console and sandbox images now pin Node
+  24.23.0 instead of following the floating `node:24` tag, and yt-dlp is upgraded
+  from 2026.07.04 to 2026.11.23 in the agent and sandbox images (YouTube and other
+  extractor fixes).
 - **The console's room preview no longer runs memory retrieval.** The
   `<retrieved_memory>` block is chosen per trigger, so the preview showed a block the
   agent would not see, at the cost of recall, a re-ranker call and judged filter
@@ -715,8 +665,6 @@ Unreleased section; it is not part of any release's notes.
   as corrections, are left alone) at a threshold of 0.55, and `style_essay_formatting` fires at 0.7. Judged texts keep
   their line breaks, so style questions see the layout. Recalibrate thresholds you
   tuned against the earlier wording.
-- **The container images pin Node 24.22.1** (agent, console and sandbox) instead of
-  following the floating `node:24` tag.
 - **Faster startup.** The Docker image now compiles the TypeScript to `dist/` at
   build time and runs it with plain `node` (with source maps), instead of
   transpiling the whole codebase through `tsx` on every container start.
@@ -748,6 +696,66 @@ Unreleased section; it is not part of any release's notes.
 
 ### Fixed
 
+- **Timed-out `yt-dlp` subprocesses could leak grandchildren and stall YouTube fetches.**
+  Each `yt-dlp` subprocess now runs in its own POSIX process group; on timeout the
+  whole group receives `SIGKILL`, and a short grace timer forcibly destroys stdio
+  streams if an escaped descendant lingers, ensuring `[youtube].concurrency` slots
+  are always released. Failed and timed-out downloads also remove leftover `.part`
+  and `.ytdl` files.
+- **Agent image build failed fetching optional `onnxruntime-node` CUDA binaries.**
+  The agent `Dockerfile` now sets `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`, since the
+  image runs ONNX on CPU only and the upstream CUDA download began returning HTTP 404.
+- **Budget-capped turns re-driven on a cheaper model could abort immediately.** A
+  turn truncated by a per-user budget cap and re-issued on a cheaper model kept the
+  capped attempt's spent wall-clock timer, which could abort the re-drive before
+  admission; the re-drive now receives a fresh wall-clock budget.
+- **Send-contract nudges now show the model its failed turn.** When a model ended a
+  turn with text instead of calling `send_message`, that turn was left out of the
+  next request, so the corrective prompt referred to output the model could not see
+  and it often wrote the same kind of text again (several nudges, then a redo or a
+  lost reply). The failed turn now stays in the request and the prompt is reworded;
+  in replays of stored sessions the nudge went from failing about 38% of the time
+  to 0%.
+- **Media is recognized by its content, not its URL or file extension**:
+  `read_image` now takes an image URL directly and reads extensionless CDN links
+  (`…/media/<id>?format=jpg&name=orig`) and files saved from them
+  (`photo.jpg:orig`), which it used to reject as an "unsupported image format".
+  It also re-compresses a large image to fit the model's limit instead of
+  refusing it. `media`, `send_message` attachments, image-generation and
+  `x_search` reference images, and linked media in messages are typed the same
+  way: by the file's bytes, then the server's Content-Type, with the extension
+  only as a last hint. A URL that turns out to be a web page is dropped after its
+  first few KB with an error saying what it is, instead of being downloaded or
+  sent as a broken image.
+- **Link previews on IRC and Discord**: the built-in page previewer (used where
+  the chat platform supplies none) no longer fails on pages larger than 128 KB,
+  which covered most real sites; it reads the page head and falls back to the
+  page `<title>` and description when there are no Open Graph tags. A link that
+  serves an image, video or audio file without looking like one is now
+  downloaded and captioned as linked media.
+- **Trigger media captioned on Discord and IRC**: a trigger message's media (its
+  attachments, images linked in its text, and link-preview media such as an X
+  post's photos) is now captioned and shown to the model as image blocks on every
+  chat platform. Only Matrix triggers got this before; on Discord and IRC the
+  trigger group was never saved, so their media stayed uncaptioned. Expect caption
+  spend on Discord and IRC triggers that carry media.
+- **Danbooru behind a Cloudflare challenge**: when Cloudflare challenges the
+  server's egress address (common on VPN and datacenter exits), the `danbooru` tool
+  now says so, and that retrying will not help, instead of returning an
+  `HTTP 403` error that quoted the challenge page's HTML.
+- **Images shown to the model when the trigger also carries other media**: the
+  image-block cascade now picks the first tier with a usable image. A voice note,
+  a video, a failed download, a missing file or an image that will not decode no
+  longer hides the images further down the cascade, such as the photo of a linked
+  X post or a linked image on the same message.
+- **Caption fallovers are logged**: a caption attempt that fails or times out and
+  falls over to the next model logs `llm_request_attempt_failed` (member, wire
+  model, status, elapsed time, the member tried next), and the member that then
+  serves logs `llm_request_fallover_served`. `image_generate`, `x_search` and
+  remote embeddings log their fallovers the same way. A caption request abandoned
+  at its timeout logs `caption_attempt_abandoned` and is recorded as an estimated
+  `caption` usage row, since the provider may still bill it.
+  `[captioning.image].timeout_ms` is now applied (it was accepted but ignored).
 - **IRC: an account whose nick was taken never registered.** When the configured
   `nick` was in use at connect time (another user, or our own previous connection
   still timing out after a restart), the server's 433 went unanswered and the
