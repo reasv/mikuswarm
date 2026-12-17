@@ -18,6 +18,8 @@ import {
   formatTagForModel,
   stripScoreTagsFromText,
   extractFirstImageFromZip,
+  computeHiresSeed,
+  roundToMultiple32,
   substituteComfyWorkflow,
   workflowAcceptsImages,
   prepareImageGenRegistry,
@@ -1036,5 +1038,193 @@ describe("IMAGE-GEN-V2: Local booru tag index, image_tags tool & structured Anim
       { prompt: "p", negativePrompt: "n", width: 832, height: 1216, seed: 1 },
     );
     assert.equal((subProto["1"] as { inputs: { text: string } }).inputs.text, "{{toString}}");
+  });
+
+  it("comfyui workflow presets (standard/hq) substitute hires placeholders, support quality_tags, and reject invalid presets", async () => {
+    const ws = await fs.mkdtemp(path.join(os.tmpdir(), "miku-comfy-presets-"));
+    const submittedWorkflows: Array<Record<string, { inputs: Record<string, unknown> }>> = [];
+    let callSeq = 0;
+    const server = http.createServer(async (req, res) => {
+      if (req.url === "/prompt" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          prompt: Record<string, { inputs: Record<string, unknown> }>;
+        };
+        submittedWorkflows.push(body.prompt);
+        callSeq += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: `p-preset-${callSeq}` }));
+        return;
+      }
+      if (req.url?.startsWith("/history/p-preset-")) {
+        const pid = req.url.slice("/history/".length);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            [pid]: {
+              status: { status_str: "success", completed: true },
+              outputs: { "1": { images: [{ filename: "out.png", subfolder: "", type: "temp" }] } },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/view?")) {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(TINY_PNG);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    setEgressGuardEnabled(false);
+
+    try {
+      const stdWf = {
+        "11": { inputs: { text: "{{prompt}}" } },
+        "19": { inputs: { seed: "{{seed}}", width: "{{width}}", height: "{{height}}", mode: "standard" } },
+      };
+      const hqWf = {
+        "11": { inputs: { text: "{{prompt}}" } },
+        "19": { inputs: { seed: "{{seed}}", width: "{{width}}", height: "{{height}}", mode: "hq" } },
+        "23": { inputs: { width: "{{hires_width}}", height: "{{hires_height}}" } },
+        "25": { inputs: { seed: "{{hires_seed}}" } },
+      };
+      const tool = createComfyUiImageTool(
+        {
+          workspaceRoot: ws,
+          fetchClient: makeStubFetchClient(),
+          downloadSizeLimit: 1024 * 1024,
+          inlineImageMaxBytes: 1024 * 1024,
+          inferenceImageOptions: DEFAULT_INFERENCE_OPTS,
+        },
+        {
+          toolName: "image_anima",
+          chains: { default: makeChain({ id: "anima-aesthetic-v1.1", provider: "comfyui", endpoint: `http://127.0.0.1:${port}`, api_key: "" }) },
+          defaultAlias: "default",
+          workflowTemplate: stdWf,
+          workflowPresets: { standard: stdWf, hq: hqWf },
+          defaultWorkflowPreset: "standard",
+          hiresScale: 1.5,
+          promptPreset: "anima",
+          defaultQualityPrefix: "masterpiece, best quality",
+          pollIntervalMs: 20,
+        },
+      );
+
+      // Default call selects standard
+      const resStd = await tool.execute("tc-std", { subject: "1girl", seed: 100 });
+      assert.equal(submittedWorkflows[0]?.["19"]?.inputs.mode, "standard");
+      assert.equal((resStd.details as { quality?: string }).quality, "standard");
+
+      // Explicit quality="hq" + quality_tags="" selects hq, computes hires_width/height/seed, and omits quality prefix
+      const resHq = await tool.execute("tc-hq", {
+        subject: "1girl",
+        aspect_ratio: "2:3",
+        quality: "hq",
+        quality_tags: "",
+        seed: 500,
+      });
+      assert.equal(submittedWorkflows[1]?.["19"]?.inputs.mode, "hq");
+      assert.equal(submittedWorkflows[1]?.["11"]?.inputs.text, "1girl");
+      assert.equal(submittedWorkflows[1]?.["23"]?.inputs.width, 1248);
+      assert.equal(submittedWorkflows[1]?.["23"]?.inputs.height, 1824);
+      assert.equal(submittedWorkflows[1]?.["25"]?.inputs.seed, 1500);
+      assert.equal((resHq.details as { quality?: string }).quality, "hq");
+      // TINY_PNG is 1x1 — actual output metadata is reported cleanly
+      assert.equal((resHq.details as { width?: number }).width, 1);
+      assert.equal((resHq.details as { height?: number }).height, 1);
+
+      // Invalid / prototype quality preset is rejected cleanly before submitting
+      const resBad = await tool.execute("tc-bad", { subject: "1girl", quality: "toString" });
+      assert.ok(String((resBad.details as { error?: string }).error).includes("unknown quality preset"));
+      assert.equal(submittedWorkflows.length, 2);
+
+      // roundToMultiple32 & computeHiresSeed edge cases
+      assert.equal(roundToMultiple32(832 * 1.5), 1248);
+      assert.equal(roundToMultiple32(NaN), 64);
+      assert.equal(roundToMultiple32(Infinity), 64);
+      assert.equal(roundToMultiple32(-50), 64);
+      assert.equal(computeHiresSeed(0), 1000);
+      assert.equal(computeHiresSeed(2147483647), 999);
+      assert.equal(computeHiresSeed(-2000), 2147482648);
+      assert.equal(computeHiresSeed(42.9), 1042);
+
+      // Reference images passed to a non-image preset return an actionable error naming image-capable presets
+      const imgTool = createComfyUiImageTool(
+        {
+          workspaceRoot: ws,
+          fetchClient: makeStubFetchClient(),
+          downloadSizeLimit: 1024 * 1024,
+          inlineImageMaxBytes: 1024 * 1024,
+          inferenceImageOptions: DEFAULT_INFERENCE_OPTS,
+        },
+        {
+          toolName: "image_mixed",
+          chains: { default: makeChain({ id: "anima", provider: "comfyui", endpoint: `http://127.0.0.1:${port}`, api_key: "" }) },
+          defaultAlias: "default",
+          workflowTemplate: stdWf,
+          workflowPresets: {
+            standard: stdWf,
+            img2img: { "1": { inputs: { image: "{{image_0}}", text: "{{prompt}}" } } },
+          },
+          defaultWorkflowPreset: "standard",
+        },
+      );
+      const resImgErr = await imgTool.execute("tc-img-mismatch", {
+        prompt: "test",
+        quality: "standard",
+        images: ["foo.png"],
+      });
+      const imgErrMsg = String((resImgErr.details as { error?: string }).error);
+      assert.ok(imgErrMsg.includes("not supported") && imgErrMsg.includes("img2img"), imgErrMsg);
+
+      // prepareImageGenRegistry supports workflow_presets-only (no workflow_file) and rejects invalid defaults/keys
+      const wfDir = await fs.mkdtemp(path.join(os.tmpdir(), "miku-wf-reg-"));
+      try {
+        const stdPath = path.join(wfDir, "std.json");
+        const hqPath = path.join(wfDir, "hq.json");
+        await fs.writeFile(stdPath, JSON.stringify(stdWf));
+        await fs.writeFile(hqPath, JSON.stringify(hqWf));
+        const baseAppCfg = {
+          models: {
+            local_anima: { id: "anima", provider: "comfyui", api: "comfyui", endpoint: "http://127.0.0.1:8188", api_key: "" },
+          },
+          image_gen: {
+            tools: {
+              image_anima: {
+                kind: "comfyui",
+                model: "local_anima",
+                workflow_presets: { standard: stdPath, hq: hqPath },
+                default_workflow_preset: "standard",
+              },
+            },
+          },
+        } as unknown as Parameters<typeof prepareImageGenRegistry>[0];
+        const reg = prepareImageGenRegistry(baseAppCfg);
+        assert.equal(reg.tools.length, 1);
+        assert.equal(reg.tools[0]?.defaultComfyWorkflowPreset, "standard");
+        assert.ok(reg.tools[0]?.comfyWorkflowPresets?.hq);
+
+        // Invalid default_workflow_preset throws
+        const badDefaultCfg = structuredClone(baseAppCfg);
+        badDefaultCfg.image_gen!.tools!.image_anima!.default_workflow_preset = "missing";
+        assert.throws(() => prepareImageGenRegistry(badDefaultCfg), /default_workflow_preset "missing"/);
+
+        // Invalid preset key (e.g. "__proto__" / bad chars) throws
+        const badKeyCfg = structuredClone(baseAppCfg);
+        badKeyCfg.image_gen!.tools!.image_anima!.workflow_presets = { "bad key!": stdPath };
+        badKeyCfg.image_gen!.tools!.image_anima!.default_workflow_preset = "bad key!";
+        assert.throws(() => prepareImageGenRegistry(badKeyCfg), /workflow_presets key/);
+      } finally {
+        await fs.rm(wfDir, { recursive: true, force: true });
+      }
+    } finally {
+      server.close();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
   });
 });

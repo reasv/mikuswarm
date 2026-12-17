@@ -22,7 +22,13 @@ import type { ImageGenCommonContext } from "./shared.js";
 
 export { createOpenRouterImageTool, buildOpenRouterImagesBody, buildOpenRouterChatBody } from "./openrouter.js";
 export { createNovelAiImageTool, buildNovelAiPayload, decodeNovelAiResponseBytes } from "./novelai.js";
-export { createComfyUiImageTool, substituteComfyWorkflow, workflowAcceptsImages } from "./comfyui.js";
+export {
+  computeHiresSeed,
+  createComfyUiImageTool,
+  roundToMultiple32,
+  substituteComfyWorkflow,
+  workflowAcceptsImages,
+} from "./comfyui.js";
 export { extractFirstImageFromZip } from "./zip.js";
 export {
   BooruTagIndex,
@@ -50,6 +56,9 @@ export interface PreparedImageGenTool {
   config: ImageGenToolConfig;
   /** Loaded ComfyUI workflow JSON template (only for kind = "comfyui"). */
   comfyWorkflow?: Record<string, unknown>;
+  /** Optional named ComfyUI workflow presets (e.g. `standard`, `hq`). */
+  comfyWorkflowPresets?: Record<string, Record<string, unknown>>;
+  defaultComfyWorkflowPreset?: string;
 }
 
 export interface PreparedImageGenRegistry {
@@ -68,6 +77,7 @@ export interface PreparedImageGenRegistry {
 }
 
 const TOOL_NAME_RE = /^[a-z][a-z0-9_]*$/;
+const WORKFLOW_PRESET_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/i;
 
 const RESERVED_BUILTIN_TOOL_NAMES = new Set<string>([
   ...REDO_SAFE_TOOL_NAMES,
@@ -75,6 +85,43 @@ const RESERVED_BUILTIN_TOOL_NAMES = new Set<string>([
   ...UNDOABLE_TOOL_NAMES,
   ...IRREVERSIBLE_TOOLS,
 ]);
+
+function loadComfyWorkflowFile(
+  toolName: string,
+  fieldLabel: string,
+  filePath: string,
+  configDir?: string,
+): Record<string, unknown> {
+  const resolvedPath = path.isAbsolute(filePath)
+    ? filePath
+    : path.resolve(configDir ?? process.cwd(), filePath);
+  let rawText: string;
+  try {
+    rawText = fs.readFileSync(resolvedPath, "utf-8");
+  } catch (error) {
+    throw new Error(
+      `[image_gen.tools.${toolName}]: failed to read ${fieldLabel} "${resolvedPath}": ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (error) {
+    throw new Error(
+      `[image_gen.tools.${toolName}]: ${fieldLabel} "${resolvedPath}" is not valid JSON: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `[image_gen.tools.${toolName}]: ${fieldLabel} "${resolvedPath}" must be a JSON object (ComfyUI API prompt graph).`,
+    );
+  }
+  return parsed as Record<string, unknown>;
+}
 
 function chainHasApiKey(chain: readonly ModelChainEntry[]): boolean {
   return chain.some((m) => (m.config.api_key ?? "").trim().length > 0);
@@ -167,42 +214,57 @@ export function prepareImageGenRegistry(
     }
 
     let comfyWorkflow: Record<string, unknown> | undefined;
+    let comfyWorkflowPresets: Record<string, Record<string, unknown>> | undefined;
+    let defaultComfyWorkflowPreset: string | undefined;
     if (toolCfg.kind === "comfyui") {
-      if (!toolCfg.workflow_file) {
-        throw new Error(`[image_gen.tools.${toolName}]: kind="comfyui" requires workflow_file.`);
-      }
-      const resolvedPath = path.isAbsolute(toolCfg.workflow_file)
-        ? toolCfg.workflow_file
-        : path.resolve(opts.configDir ?? process.cwd(), toolCfg.workflow_file);
-      let rawText: string;
-      try {
-        rawText = fs.readFileSync(resolvedPath, "utf-8");
-      } catch (error) {
+      const presetEntries = Object.entries(toolCfg.workflow_presets ?? {});
+      if (!toolCfg.workflow_file && presetEntries.length === 0) {
         throw new Error(
-          `[image_gen.tools.${toolName}]: failed to read workflow_file "${resolvedPath}": ${
-            error instanceof Error ? error.message : String(error)
-          }`,
+          `[image_gen.tools.${toolName}]: kind="comfyui" requires workflow_file or non-empty workflow_presets.`,
         );
       }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch (error) {
-        throw new Error(
-          `[image_gen.tools.${toolName}]: workflow_file "${resolvedPath}" is not valid JSON: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
+      if (toolCfg.default_workflow_preset !== undefined) {
+        if (presetEntries.length === 0 || !Object.prototype.hasOwnProperty.call(toolCfg.workflow_presets, toolCfg.default_workflow_preset)) {
+          throw new Error(
+            `[image_gen.tools.${toolName}]: default_workflow_preset "${toolCfg.default_workflow_preset}" must match a key in workflow_presets.`,
+          );
+        }
       }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error(
-          `[image_gen.tools.${toolName}]: workflow_file "${resolvedPath}" must be a JSON object (ComfyUI API prompt graph).`,
-        );
+      if (presetEntries.length > 0) {
+        comfyWorkflowPresets = Object.create(null) as Record<string, Record<string, unknown>>;
+        for (const [presetName, filePath] of presetEntries) {
+          if (!WORKFLOW_PRESET_NAME_RE.test(presetName)) {
+            throw new Error(
+              `[image_gen.tools.${toolName}]: workflow_presets key "${presetName}" must match ${WORKFLOW_PRESET_NAME_RE}.`,
+            );
+          }
+          comfyWorkflowPresets[presetName] = loadComfyWorkflowFile(
+            toolName,
+            `workflow_presets.${presetName}`,
+            filePath,
+            opts.configDir,
+          );
+        }
+        defaultComfyWorkflowPreset =
+          toolCfg.default_workflow_preset ??
+          (Object.prototype.hasOwnProperty.call(comfyWorkflowPresets, "standard")
+            ? "standard"
+            : presetEntries[0]![0]);
       }
-      comfyWorkflow = parsed as Record<string, unknown>;
+      if (toolCfg.workflow_file) {
+        comfyWorkflow = loadComfyWorkflowFile(toolName, "workflow_file", toolCfg.workflow_file, opts.configDir);
+      } else {
+        comfyWorkflow = comfyWorkflowPresets![defaultComfyWorkflowPreset!]!;
+      }
     }
 
-    tools.push({ toolName, config: toolCfg, comfyWorkflow });
+    tools.push({
+      toolName,
+      config: toolCfg,
+      comfyWorkflow,
+      comfyWorkflowPresets,
+      defaultComfyWorkflowPreset,
+    });
   }
 
   const toolNames = [
@@ -398,6 +460,9 @@ export function buildSessionImageGenTools(input: {
           chains,
           defaultAlias,
           workflowTemplate: item.comfyWorkflow!,
+          workflowPresets: item.comfyWorkflowPresets,
+          defaultWorkflowPreset: item.defaultComfyWorkflowPreset,
+          hiresScale: tc.hires_scale,
           defaultWidth: tc.default_width,
           defaultHeight: tc.default_height,
           aspectRatios: tc.aspect_ratios as Record<string, [number, number]> | undefined,

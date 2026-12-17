@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import sharp from "sharp";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "@earendil-works/pi-ai";
 import {
@@ -38,7 +39,20 @@ const DEFAULT_ASPECT_RATIOS: Record<string, [number, number]> = {
   "16:9": [1344, 768],
 };
 
-const PLACEHOLDER_RE = /\{\{(prompt|negative_prompt|width|height|seed|image_\d+)\}\}/g;
+const PLACEHOLDER_RE = /\{\{(prompt|negative_prompt|width|height|seed|hires_width|hires_height|hires_seed|image_\d+)\}\}/g;
+
+const MAX_COMFY_SEED = 2147483647;
+const COMFY_SEED_MOD = MAX_COMFY_SEED + 1;
+
+export function roundToMultiple32(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 64;
+  return Math.max(64, Math.round(value / 32) * 32);
+}
+
+export function computeHiresSeed(seed: number): number {
+  const s = Number.isFinite(seed) ? Math.trunc(seed) : 0;
+  return (((s + 1000) % COMFY_SEED_MOD) + COMFY_SEED_MOD) % COMFY_SEED_MOD;
+}
 
 export interface ComfyUiImageToolConfig {
   toolName: string;
@@ -47,6 +61,11 @@ export interface ComfyUiImageToolConfig {
   chains: Record<string, ModelChainEntry[]>;
   defaultAlias: string;
   workflowTemplate: Record<string, unknown>;
+  /** Optional named workflow presets (e.g. `standard`, `hq`). Exposes a `quality` enum when >1 preset exists. */
+  workflowPresets?: Record<string, Record<string, unknown>>;
+  defaultWorkflowPreset?: string;
+  /** Multiplier used to compute `{{hires_width}}` / `{{hires_height}}` (rounded to multiples of 32). Defaults to 1.5. */
+  hiresScale?: number;
   defaultWidth?: number;
   defaultHeight?: number;
   aspectRatios?: Record<string, [number, number]>;
@@ -63,7 +82,10 @@ export interface ComfyUiImageToolConfig {
 
 interface ComfyUiParams {
   prompt?: string;
+  /** Workflow quality preset name when `workflowPresets` has >1 entries. */
   quality?: string;
+  /** Optional Anima quality-tag prefix override (`""` to omit). */
+  quality_tags?: string;
   rating?: AnimaRating;
   subject?: string;
   characters?: string[];
@@ -124,13 +146,22 @@ export function substituteComfyWorkflow(
     width: number;
     height: number;
     seed: number;
+    hiresWidth?: number;
+    hiresHeight?: number;
+    hiresSeed?: number;
     images?: string[];
   },
 ): Record<string, unknown> {
+  const hiresWidth = vars.hiresWidth ?? roundToMultiple32(vars.width * 1.5);
+  const hiresHeight = vars.hiresHeight ?? roundToMultiple32(vars.height * 1.5);
+  const hiresSeed = vars.hiresSeed ?? computeHiresSeed(vars.seed);
   const numericTokens: Record<string, number> = {
     "{{width}}": vars.width,
     "{{height}}": vars.height,
     "{{seed}}": vars.seed,
+    "{{hires_width}}": hiresWidth,
+    "{{hires_height}}": hiresHeight,
+    "{{hires_seed}}": hiresSeed,
   };
   const stringTokens: Record<string, string> = {
     "{{prompt}}": vars.prompt,
@@ -138,6 +169,9 @@ export function substituteComfyWorkflow(
     "{{width}}": String(vars.width),
     "{{height}}": String(vars.height),
     "{{seed}}": String(vars.seed),
+    "{{hires_width}}": String(hiresWidth),
+    "{{hires_height}}": String(hiresHeight),
+    "{{hires_seed}}": String(hiresSeed),
   };
   for (let i = 0; i < (vars.images?.length ?? 0); i++) {
     stringTokens[`{{image_${i}}}`] = vars.images![i]!;
@@ -179,7 +213,38 @@ export function createComfyUiImageTool(
   const aspectEnum = Object.keys(aspectRatios);
   const defaultWidth = cfg.defaultWidth ?? 832;
   const defaultHeight = cfg.defaultHeight ?? 1216;
-  const supportsImages = workflowAcceptsImages(cfg.workflowTemplate);
+  const hiresScale =
+    cfg.hiresScale !== undefined && Number.isFinite(cfg.hiresScale) && cfg.hiresScale > 0
+      ? cfg.hiresScale
+      : 1.5;
+  const presetEntries = cfg.workflowPresets ? Object.entries(cfg.workflowPresets) : [];
+  const presetNames = presetEntries.map(([name]) => name);
+  if (
+    cfg.defaultWorkflowPreset !== undefined &&
+    (presetNames.length === 0 || !Object.prototype.hasOwnProperty.call(cfg.workflowPresets, cfg.defaultWorkflowPreset))
+  ) {
+    throw new Error(
+      `${cfg.toolName}: defaultWorkflowPreset "${cfg.defaultWorkflowPreset}" must match a key in workflowPresets.`,
+    );
+  }
+  const defaultPresetName =
+    presetNames.length > 0
+      ? (cfg.defaultWorkflowPreset ??
+        (Object.prototype.hasOwnProperty.call(cfg.workflowPresets, "standard")
+          ? "standard"
+          : presetNames[0]!))
+      : undefined;
+  const hasSelectablePresets = presetNames.length > 1;
+  const presetAcceptsImages = new Map<string, boolean>();
+  for (const [name, tpl] of presetEntries) {
+    presetAcceptsImages.set(name, workflowAcceptsImages(tpl));
+  }
+  const fallbackAcceptsImages = workflowAcceptsImages(cfg.workflowTemplate);
+  const supportsImages =
+    presetEntries.length > 0
+      ? [...presetAcceptsImages.values()].some(Boolean)
+      : fallbackAcceptsImages;
+  const imageCapablePresets = presetNames.filter((name) => presetAcceptsImages.get(name));
   const maxInputImages = Math.max(1, Math.min(6, cfg.maxInputImages ?? 4));
   const isAnimaPreset = cfg.promptPreset === "anima";
 
@@ -234,10 +299,10 @@ export function createComfyUiImageTool(
                 description: "Optional safety/rating steering tag ('safe', 'sensitive', 'nsfw', or 'explicit').",
               }),
             ),
-            quality: Type.Optional(
+            quality_tags: Type.Optional(
               Type.String({
                 description:
-                  "Optional quality prefix override (defaults to configured quality prefix; pass empty string '' to omit).",
+                  "Optional quality-tag prefix override (defaults to configured quality prefix; pass empty string '' to omit).",
               }),
             ),
             prompt: Type.Optional(
@@ -272,6 +337,17 @@ export function createComfyUiImageTool(
           description: `Output aspect ratio (${aspectEnum.join(", ")}). Omit for default (${defaultWidth}x${defaultHeight}).`,
         }),
       ),
+      ...(presetNames.length > 1
+        ? {
+            quality: Type.Optional(
+              Type.Unsafe<string>({
+                type: "string",
+                enum: presetNames,
+                description: `Workflow quality preset (${presetNames.join(", ")}). Defaults to "${defaultPresetName}".`,
+              }),
+            ),
+          }
+        : {}),
       seed: Type.Optional(
         Type.Integer({ minimum: 0, maximum: 2147483647, description: "Optional integer seed for reproducible variations." }),
       ),
@@ -307,11 +383,17 @@ export function createComfyUiImageTool(
       let resolvedAliases: string[] = [];
       let promptWarnings: string[] = [];
       if (isAnimaPreset) {
-        const assembled = assembleAnimaPrompt(params, {
-          tagIndex: cfg.tagIndex,
-          defaultQualityPrefix: cfg.defaultQualityPrefix,
-          stripScoreTags: cfg.stripScoreTags,
-        });
+        const assembled = assembleAnimaPrompt(
+          {
+            ...params,
+            quality: params.quality_tags,
+          },
+          {
+            tagIndex: cfg.tagIndex,
+            defaultQualityPrefix: cfg.defaultQualityPrefix,
+            stripScoreTags: cfg.stripScoreTags,
+          },
+        );
         prompt = assembled.prompt;
         negativeExtra = assembled.negativePromptExtra;
         resolvedAliases = assembled.resolvedAliases;
@@ -345,8 +427,33 @@ export function createComfyUiImageTool(
           }
         }
 
+        let selectedPresetName = defaultPresetName;
+        let activeTemplate = cfg.workflowTemplate;
+        let activeAcceptsImages = fallbackAcceptsImages;
+        if (presetNames.length > 0 && cfg.workflowPresets) {
+          if (params.quality !== undefined) {
+            if (!Object.prototype.hasOwnProperty.call(cfg.workflowPresets, params.quality)) {
+              return textError(
+                `${cfg.toolName}: unknown quality preset "${params.quality}". Valid options: ${presetNames.join(", ")}.`,
+              );
+            }
+            selectedPresetName = params.quality;
+          }
+          activeTemplate = cfg.workflowPresets[selectedPresetName!]!;
+          activeAcceptsImages = presetAcceptsImages.get(selectedPresetName!) ?? false;
+        }
+
         let refs: LoadedReferenceImage[] = [];
-        if (supportsImages && params.images && params.images.length > 0) {
+        if (params.images && params.images.length > 0) {
+          if (!activeAcceptsImages) {
+            const hint =
+              imageCapablePresets.length > 0
+                ? ` Use a preset that supports reference images: ${imageCapablePresets.join(", ")}.`
+                : "";
+            return textError(
+              `${cfg.toolName}: reference images are not supported by${selectedPresetName ? ` quality preset "${selectedPresetName}"` : " this workflow"}.${hint}`,
+            );
+          }
           try {
             refs = await loadReferenceImages(params.images, context);
           } catch (error) {
@@ -354,10 +461,14 @@ export function createComfyUiImageTool(
           }
         }
 
-        const [width, height] = params.aspect_ratio && aspectRatios[params.aspect_ratio]
-          ? aspectRatios[params.aspect_ratio]!
-          : [defaultWidth, defaultHeight];
-        const seed = params.seed ?? Math.floor(Math.random() * 2147483647);
+        const [width, height] =
+          params.aspect_ratio && Object.prototype.hasOwnProperty.call(aspectRatios, params.aspect_ratio)
+            ? aspectRatios[params.aspect_ratio]!
+            : [defaultWidth, defaultHeight];
+        const seed = params.seed ?? Math.floor(Math.random() * MAX_COMFY_SEED);
+        const hiresWidth = roundToMultiple32(width * hiresScale);
+        const hiresHeight = roundToMultiple32(height * hiresScale);
+        const hiresSeed = computeHiresSeed(seed);
         const negativePrompt = mergeNegative(
           cfg.defaultNegativePrompt,
           negativeExtra,
@@ -389,12 +500,15 @@ export function createComfyUiImageTool(
               const res = await runComfyJob({
                 baseUrl,
                 apiKey,
-                template: cfg.workflowTemplate,
+                template: activeTemplate,
                 prompt,
                 negativePrompt,
                 width,
                 height,
                 seed,
+                hiresWidth,
+                hiresHeight,
+                hiresSeed,
                 refs,
                 pollIntervalMs,
                 timeoutMs,
@@ -455,12 +569,24 @@ export function createComfyUiImageTool(
           }
         }
 
+        let outWidth = width;
+        let outHeight = height;
+        try {
+          const meta = await sharp(rawBuffer).metadata();
+          if (meta.width && meta.height) {
+            outWidth = meta.width;
+            outHeight = meta.height;
+          }
+        } catch {
+          /* fallback to requested base dimensions */
+        }
+
         const { inline, inlineError } = await conditionInlinePreview(rawBuffer, context);
         const lines = [
           `## Local image generation (${cfg.toolName})`,
           "",
           `Saved to \`${saved.relPath}\` using \`${billed?.config.id ?? tierLabel}\`.`,
-          `- resolution: ${width}x${height} | seed: ${seed}`,
+          `- resolution: ${outWidth}x${outHeight}${hasSelectablePresets && selectedPresetName ? ` | quality: ${selectedPresetName}` : ""} | seed: ${seed}`,
           ...(isAnimaPreset ? [`- final prompt: \`${prompt}\``] : []),
           ...(resolvedAliases.length > 0 ? [`- auto-resolved tags: ${resolvedAliases.join("; ")}`] : []),
           ...promptWarnings.map((w) => `- tag note: ${w}`),
@@ -479,8 +605,9 @@ export function createComfyUiImageTool(
           details: {
             path: saved.relPath,
             model: billed?.config.id ?? tierLabel,
-            width,
-            height,
+            width: outWidth,
+            height: outHeight,
+            ...(hasSelectablePresets && selectedPresetName ? { quality: selectedPresetName } : {}),
             seed,
             mimeType: saved.mimeType,
             ...(isAnimaPreset
@@ -518,6 +645,9 @@ async function runComfyJob(input: {
   width: number;
   height: number;
   seed: number;
+  hiresWidth: number;
+  hiresHeight: number;
+  hiresSeed: number;
   refs: LoadedReferenceImage[];
   pollIntervalMs: number;
   timeoutMs: number;
@@ -563,6 +693,9 @@ async function runComfyJob(input: {
       width: input.width,
       height: input.height,
       seed: input.seed,
+      hiresWidth: input.hiresWidth,
+      hiresHeight: input.hiresHeight,
+      hiresSeed: input.hiresSeed,
       images: uploadedNames,
     });
 

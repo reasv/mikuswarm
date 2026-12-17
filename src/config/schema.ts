@@ -2346,6 +2346,9 @@ const ImageGenToolConfigSchema = StrictObject({
   quality_toggle: Type.Optional(Type.Boolean()),
   // ComfyUI-specific knobs
   workflow_file: Type.Optional(Type.String({ minLength: 1 })),
+  workflow_presets: Type.Optional(Type.Record(Type.String({ minLength: 1 }), Type.String({ minLength: 1 }))),
+  default_workflow_preset: Type.Optional(Type.String({ minLength: 1 })),
+  hires_scale: Type.Optional(Type.Number({ minimum: 1.0, maximum: 4.0 })),
   default_width: Type.Optional(Type.Integer({ minimum: 64, maximum: 4096 })),
   default_height: Type.Optional(Type.Integer({ minimum: 64, maximum: 4096 })),
   aspect_ratios: Type.Optional(
