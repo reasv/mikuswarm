@@ -23,6 +23,7 @@ import {
 import { createLoadSkillTool } from "../src/tools/load-skill.js";
 import { DynamicToolRegistry } from "../src/agent/dynamic-tools.js";
 import { setEgressGuardEnabled } from "../src/tools/ssrf.js";
+import { validateDecisionsConfig } from "../src/decisions/config.js";
 import type { ModelChainEntry } from "../src/agent/model-fallback.js";
 import type { FetchClient } from "../src/enrichment/fetch-client.js";
 import type { ImageProcessingOptions } from "../src/media/index.js";
@@ -551,6 +552,28 @@ describe("IMAGE-GEN-V2: Per-user imagen limits & live skill-load quota note", ()
       },
     } as unknown as AppConfig;
     assert.throws(() => prepareImageGenRegistry(cfg), /collides with built-in tool/);
+  });
+
+  it("allows image-only api models in [image_gen.tools.*] while rejecting them on chat lanes", () => {
+    const baseCfg = {
+      agent: { session_types: { default: { model: "default" } } },
+      models: {
+        default: { id: "chat-m", provider: "openai", endpoint: "http://x", api_key: "k", input_modalities: ["text"], max_tokens: 1000, context_window: 4000 },
+        anima: { id: "anima", provider: "comfyui", api: "comfyui", endpoint: "http://127.0.0.1:8188", api_key: "", input_modalities: ["text"], max_tokens: 1, context_window: 1 },
+      },
+      image_gen: {
+        tools: {
+          image_anima: { kind: "comfyui", model: "anima", workflow_file: "x.json" },
+        },
+      },
+    } as unknown as AppConfig;
+    assert.doesNotThrow(() => validateDecisionsConfig(baseCfg));
+
+    const badChat = {
+      ...baseCfg,
+      agent: { session_types: { default: { model: "anima" } } },
+    } as unknown as AppConfig;
+    assert.throws(() => validateDecisionsConfig(badChat), /image-only wire api/);
   });
 
   it("correctly increments room-scoped rules & {room_id} partitions from timeline_key", () => {

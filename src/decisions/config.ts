@@ -496,6 +496,7 @@ export function validateDecisionsConfig(config: AppConfig, opts: DecisionValidat
     );
   }
   for (const ref of collectChatModelRefs(config, imageOnlyKeys)) {
+    if (ref.path.startsWith("image_gen.") || ref.path.includes(".image_gen.")) continue;
     throw new Error(
       `${ref.path} = "${ref.key}" uses an image-only wire api; image-only models can only be used from [image_gen]`,
     );
