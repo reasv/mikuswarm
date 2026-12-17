@@ -7,6 +7,8 @@ import {
   type ModelChainEntry,
 } from "../../agent/model-fallback.js";
 import { computeUsageCost } from "../../agent/usage.js";
+import { assembleAnimaPrompt, type AnimaRating } from "./anima-prompt.js";
+import type { BooruTagIndex } from "./tag-index.js";
 import {
   DEFAULT_TIMEOUT_MS,
   abortError,
@@ -53,10 +55,22 @@ export interface ComfyUiImageToolConfig {
   timeoutMs?: number;
   outputSubdir?: string;
   maxInputImages?: number;
+  promptPreset?: "anima";
+  stripScoreTags?: boolean;
+  defaultQualityPrefix?: string;
+  tagIndex?: BooruTagIndex;
 }
 
 interface ComfyUiParams {
   prompt?: string;
+  quality?: string;
+  rating?: AnimaRating;
+  subject?: string;
+  characters?: string[];
+  series?: string[];
+  artists?: string[];
+  tags?: string[];
+  description?: string;
   negative_prompt?: string;
   replace_negative?: boolean;
   aspect_ratio?: string;
@@ -131,7 +145,7 @@ export function substituteComfyWorkflow(
 
   const walk = (node: unknown): unknown => {
     if (typeof node === "string") {
-      if (node in numericTokens) return numericTokens[node];
+      if (Object.prototype.hasOwnProperty.call(numericTokens, node)) return numericTokens[node];
       return node.replace(PLACEHOLDER_RE, (match) =>
         Object.prototype.hasOwnProperty.call(stringTokens, match) ? stringTokens[match]! : match,
       );
@@ -167,13 +181,79 @@ export function createComfyUiImageTool(
   const defaultHeight = cfg.defaultHeight ?? 1216;
   const supportsImages = workflowAcceptsImages(cfg.workflowTemplate);
   const maxInputImages = Math.max(1, Math.min(6, cfg.maxInputImages ?? 4));
+  const isAnimaPreset = cfg.promptPreset === "anima";
 
   const parameters = Type.Object(
     {
-      prompt: Type.String({
-        minLength: 1,
-        description: "Positive prompt describing the image to generate.",
-      }),
+      ...(isAnimaPreset
+        ? {
+            subject: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description: "Subject count and framing tags, e.g. '1girl, solo' or '2girls'.",
+              }),
+            ),
+            characters: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: 10,
+                description:
+                  "Canonical character tags (e.g. 'mordred (fate)'). Tool auto-resolves known aliases and escapes parentheses for ComfyUI.",
+              }),
+            ),
+            series: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: 6,
+                description: "Canonical series/copyright tags (e.g. 'fate/grand order'). Tool auto-resolves and escapes.",
+              }),
+            ),
+            artists: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: 6,
+                description:
+                  "Artist tags (with or without '@', e.g. 'ask (askzy)' or '(ask (askzy):1.4)'). Tool auto-prefixes '@', escapes parentheses, and checks Anima artist coverage.",
+              }),
+            ),
+            tags: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: 40,
+                description:
+                  "General visual tags (hair, eyes, outfit, pose, expression, lighting, setting). Underscores normalized to spaces; explicit '(tag:1.8)' weights preserved.",
+              }),
+            ),
+            description: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description:
+                  "Optional 2+ natural-language sentences describing spatial layout, character interactions, framing, and mood (recommended for multi-character or complex scenes).",
+              }),
+            ),
+            rating: Type.Optional(
+              Type.Unsafe<AnimaRating>({
+                type: "string",
+                enum: ["safe", "sensitive", "nsfw", "explicit"],
+                description: "Optional safety/rating steering tag ('safe', 'sensitive', 'nsfw', or 'explicit').",
+              }),
+            ),
+            quality: Type.Optional(
+              Type.String({
+                description:
+                  "Optional quality prefix override (defaults to configured quality prefix; pass empty string '' to omit).",
+              }),
+            ),
+            prompt: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description:
+                  "Optional raw positive prompt (use structured fields above by default; raw prompt is appended if combined or used directly if supplied alone).",
+              }),
+            ),
+          }
+        : {
+            prompt: Type.String({
+              minLength: 1,
+              description: "Positive prompt describing the image to generate.",
+            }),
+          }),
       negative_prompt: Type.Optional(
         Type.String({
           description:
@@ -222,8 +302,29 @@ export function createComfyUiImageTool(
     parameters,
     execute: async (toolCallId, rawParams, agentSignal) => {
       const params = rawParams as ComfyUiParams;
-      const prompt = params.prompt?.trim();
-      if (!prompt) return textError(`${cfg.toolName} requires a non-empty 'prompt'.`);
+      let prompt: string;
+      let negativeExtra = params.negative_prompt;
+      let resolvedAliases: string[] = [];
+      let promptWarnings: string[] = [];
+      if (isAnimaPreset) {
+        const assembled = assembleAnimaPrompt(params, {
+          tagIndex: cfg.tagIndex,
+          defaultQualityPrefix: cfg.defaultQualityPrefix,
+          stripScoreTags: cfg.stripScoreTags,
+        });
+        prompt = assembled.prompt;
+        negativeExtra = assembled.negativePromptExtra;
+        resolvedAliases = assembled.resolvedAliases;
+        promptWarnings = assembled.warnings;
+        if (!prompt) {
+          return textError(
+            `${cfg.toolName} requires structured prompt fields (e.g. 'subject', 'tags', 'description') or a non-empty 'prompt'.`,
+          );
+        }
+      } else {
+        prompt = params.prompt?.trim() ?? "";
+        if (!prompt) return textError(`${cfg.toolName} requires a non-empty 'prompt'.`);
+      }
 
       const chain = cfg.chains[cfg.defaultAlias]!;
       const tierLabel = chain[0]!.logicalId;
@@ -259,7 +360,7 @@ export function createComfyUiImageTool(
         const seed = params.seed ?? Math.floor(Math.random() * 2147483647);
         const negativePrompt = mergeNegative(
           cfg.defaultNegativePrompt,
-          params.negative_prompt,
+          negativeExtra,
           params.replace_negative === true,
         );
 
@@ -360,6 +461,9 @@ export function createComfyUiImageTool(
           "",
           `Saved to \`${saved.relPath}\` using \`${billed?.config.id ?? tierLabel}\`.`,
           `- resolution: ${width}x${height} | seed: ${seed}`,
+          ...(isAnimaPreset ? [`- final prompt: \`${prompt}\``] : []),
+          ...(resolvedAliases.length > 0 ? [`- auto-resolved tags: ${resolvedAliases.join("; ")}`] : []),
+          ...promptWarnings.map((w) => `- tag note: ${w}`),
           ...(inlineError ? [`- (inline preview unavailable: ${inlineError})`] : []),
           "",
           `To post this image to the chat, call \`send_message\` with \`media: "${saved.relPath}"\`.`,
@@ -379,6 +483,9 @@ export function createComfyUiImageTool(
             height,
             seed,
             mimeType: saved.mimeType,
+            ...(isAnimaPreset
+              ? { finalPrompt: prompt, resolvedAliases, warnings: promptWarnings }
+              : {}),
           },
         };
       } finally {

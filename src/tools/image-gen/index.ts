@@ -16,12 +16,33 @@ import { createImageGenTool } from "../image-gen.js";
 import { createOpenRouterImageTool } from "./openrouter.js";
 import { createNovelAiImageTool } from "./novelai.js";
 import { createComfyUiImageTool } from "./comfyui.js";
+import { BooruTagIndex } from "./tag-index.js";
+import { createImageTagsTool } from "./tag-tool.js";
 import type { ImageGenCommonContext } from "./shared.js";
 
 export { createOpenRouterImageTool, buildOpenRouterImagesBody, buildOpenRouterChatBody } from "./openrouter.js";
 export { createNovelAiImageTool, buildNovelAiPayload, decodeNovelAiResponseBytes } from "./novelai.js";
 export { createComfyUiImageTool, substituteComfyWorkflow, workflowAcceptsImages } from "./comfyui.js";
 export { extractFirstImageFromZip } from "./zip.js";
+export {
+  BooruTagIndex,
+  escapeComfyParens,
+  formatComfyWeightedToken,
+  formatTagForModel,
+  normalizeBooruTag,
+  type TagCategory,
+  type TagEntry,
+  type TagFormat,
+} from "./tag-index.js";
+export { createImageTagsTool, type ImageTagsToolConfig } from "./tag-tool.js";
+export {
+  assembleAnimaPrompt,
+  stripScoreTagsFromText,
+  type AnimaPromptAssemblyOptions,
+  type AnimaPromptAssemblyResult,
+  type AnimaRating,
+  type AnimaStructuredPromptInput,
+} from "./anima-prompt.js";
 export type { ImageGenCommonContext, ToolUsageRecord } from "./shared.js";
 
 export interface PreparedImageGenTool {
@@ -40,6 +61,10 @@ export interface PreparedImageGenRegistry {
   toolNames: string[];
   /** Every configured `[image_gen.tools.*]` name (incl. soft-disabled), for limit validation. */
   allConfiguredToolNames: string[];
+  /** Optional read-only local booru/model tag index (`[image_gen.tag_index]`). */
+  tagIndex?: BooruTagIndex;
+  /** Tool name for the local tag lookup tool when `tagIndex` is active (default `"image_tags"`). */
+  tagToolName?: string;
 }
 
 const TOOL_NAME_RE = /^[a-z][a-z0-9_]*$/;
@@ -184,7 +209,50 @@ export function prepareImageGenRegistry(
     ...(legacyEnabled ? ["image_generate"] : []),
     ...tools.map((t) => t.toolName),
   ];
-  return { legacyEnabled, tools, toolNames, allConfiguredToolNames };
+
+  // Optional offline booru/model tag index (`[image_gen.tag_index]`).
+  let tagIndex: BooruTagIndex | undefined;
+  let tagToolName: string | undefined;
+  const tagIdxCfg = imageGen.tag_index;
+  if (tagIdxCfg && tagIdxCfg.enabled !== false) {
+    const name = tagIdxCfg.tool_name ?? "image_tags";
+    if (!TOOL_NAME_RE.test(name)) {
+      throw new Error(
+        `[image_gen.tag_index]: tool_name "${name}" must match ${TOOL_NAME_RE} (lowercase letters, digits, underscores).`,
+      );
+    }
+    if (RESERVED_BUILTIN_TOOL_NAMES.has(name) || allConfiguredToolNames.includes(name)) {
+      throw new Error(
+        `[image_gen.tag_index]: tool_name "${name}" collides with an existing tool name.`,
+      );
+    }
+    const dbPath = path.isAbsolute(tagIdxCfg.db_path)
+      ? tagIdxCfg.db_path
+      : path.resolve(opts.configDir ?? process.cwd(), tagIdxCfg.db_path);
+    if (!fs.existsSync(dbPath)) {
+      opts.logger?.warn("image_gen_tag_index_missing", { dbPath, toolName: name });
+    } else {
+      try {
+        tagIndex = BooruTagIndex.openReadOnly(dbPath);
+        tagToolName = name;
+        const meta = tagIndex.getMeta();
+        opts.logger?.info("image_gen_tag_index_ready", {
+          dbPath,
+          toolName: name,
+          totalTags: meta.total_tags,
+          animaArtists: meta.anima_artists,
+        });
+      } catch (error) {
+        throw new Error(
+          `[image_gen.tag_index]: failed to open SQLite tag index at "${dbPath}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+  }
+
+  return { legacyEnabled, tools, toolNames, allConfiguredToolNames, tagIndex, tagToolName };
 }
 
 /** Resolve the catalog entries (toolName, primary logicalModelId, skill) for an agent. */
@@ -338,6 +406,10 @@ export function buildSessionImageGenTools(input: {
           timeoutMs: tc.timeout_ms ?? globalCfg.timeout_ms,
           outputSubdir: tc.output_subdir ?? globalCfg.output_subdir,
           maxInputImages: tc.max_input_images,
+          promptPreset: tc.prompt_preset,
+          stripScoreTags: tc.strip_score_tags,
+          defaultQualityPrefix: tc.default_quality_prefix,
+          tagIndex: input.registry.tagIndex,
         }),
       );
     } else if (tc.kind === "gemini") {
@@ -360,6 +432,15 @@ export function buildSessionImageGenTools(input: {
         }),
       );
     }
+  }
+
+  if (input.registry.tagIndex && input.registry.tagToolName) {
+    out.push(
+      createImageTagsTool(input.registry.tagIndex, {
+        toolName: input.registry.tagToolName,
+        defaultFormat: globalCfg.tag_index?.default_format ?? "anima",
+      }),
+    );
   }
 
   return out;

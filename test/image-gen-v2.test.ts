@@ -6,10 +6,17 @@ import path from "node:path";
 import { deflateRawSync } from "node:zlib";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import Database from "better-sqlite3";
 import {
   createOpenRouterImageTool,
   createNovelAiImageTool,
   createComfyUiImageTool,
+  createImageTagsTool,
+  BooruTagIndex,
+  assembleAnimaPrompt,
+  escapeComfyParens,
+  formatTagForModel,
+  stripScoreTagsFromText,
   extractFirstImageFromZip,
   substituteComfyWorkflow,
   workflowAcceptsImages,
@@ -673,5 +680,361 @@ describe("IMAGE-GEN-V2: Per-user imagen limits & live skill-load quota note", ()
     } finally {
       await fs.rm(ws, { recursive: true, force: true });
     }
+  });
+});
+
+function buildFixtureTagIndex(): BooruTagIndex {
+  const db = new Database(":memory:");
+  db.exec(`
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE tags (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      display TEXT NOT NULL,
+      category TEXT NOT NULL,
+      gelbooru_count INTEGER NOT NULL DEFAULT 0,
+      danbooru_count INTEGER NOT NULL DEFAULT 0,
+      post_count INTEGER NOT NULL DEFAULT 0,
+      source TEXT NOT NULL,
+      anima_artist INTEGER NOT NULL DEFAULT 0,
+      anima_rank INTEGER NOT NULL DEFAULT 0,
+      aliases_text TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE aliases (
+      alias TEXT NOT NULL,
+      alias_display TEXT NOT NULL,
+      target_name TEXT NOT NULL,
+      source TEXT NOT NULL,
+      PRIMARY KEY (alias, source)
+    );
+    CREATE INDEX idx_tags_display ON tags(display);
+    CREATE INDEX idx_aliases_alias ON aliases(alias);
+    CREATE INDEX idx_aliases_display ON aliases(alias_display);
+    INSERT INTO meta (key, value) VALUES ('total_tags', '6'), ('anima_artists', '2');
+    INSERT INTO tags (name, display, category, gelbooru_count, danbooru_count, post_count, source, anima_artist, anima_rank, aliases_text) VALUES
+      ('mordred_(fate)', 'mordred (fate)', 'character', 6100, 6200, 6200, 'both', 0, 0, 'mordred pendragon'),
+      ('saber_(fate)', 'saber (fate)', 'character', 20000, 18000, 20000, 'both', 0, 0, 'saber'),
+      ('fate/grand_order', 'fate/grand order', 'copyright', 90000, 95000, 95000, 'both', 0, 0, 'fgo'),
+      ('ask_(askzy)', 'ask (askzy)', 'artist', 500, 580, 580, 'both', 1, 1561, 'askzy'),
+      ('new_artist_2026', 'new artist 2026', 'artist', 0, 80, 80, 'danbooru', 0, 0, ''),
+      ('obscure_char', 'obscure char', 'character', 10, 12, 12, 'both', 0, 0, ''),
+      ('dan_only_spelling', 'dan only spelling', 'general', 0, 900, 900, 'danbooru', 0, 0, ''),
+      ('gel_pref_spelling', 'gel pref spelling', 'general', 950, 0, 950, 'gelbooru', 0, 0, 'dan only spelling');
+    INSERT INTO aliases (alias, alias_display, target_name, source) VALUES
+      ('mordred_pendragon', 'mordred pendragon', 'mordred_(fate)', 'danbooru'),
+      ('saber', 'saber', 'saber_(fate)', 'gelbooru'),
+      ('fgo', 'fgo', 'fate/grand_order', 'danbooru'),
+      ('askzy', 'askzy', 'ask_(askzy)', 'danbooru'),
+      ('dan_only_spelling', 'dan only spelling', 'gel_pref_spelling', 'gelbooru');
+    CREATE VIRTUAL TABLE tags_fts USING fts5(
+      display,
+      aliases_text,
+      content='tags',
+      content_rowid='id',
+      tokenize="unicode61 tokenchars '@/-'"
+    );
+    INSERT INTO tags_fts(tags_fts) VALUES('rebuild');
+  `);
+  return new BooruTagIndex(db);
+}
+
+describe("IMAGE-GEN-V2: Local booru tag index, image_tags tool & structured Anima prompts", () => {
+  it("resolves exact, alias, Gelbooru-preferred, FTS5, and special-char queries safely", () => {
+    const idx = buildFixtureTagIndex();
+    try {
+      // Alias + Anima ComfyUI formatting
+      const r1 = idx.lookup("mordred pendragon", { category: "character", format: "anima" });
+      assert.equal(r1[0]?.name, "mordred_(fate)");
+      assert.equal(formatTagForModel(r1[0]!, "anima"), "mordred \\(fate\\)");
+      assert.equal(formatTagForModel(r1[0]!, "novelai"), "mordred (fate)");
+
+      // Artist formatting & Anima 59k rank
+      const r2 = idx.lookup("askzy", { category: "artist", format: "anima" });
+      assert.equal(r2[0]?.name, "ask_(askzy)");
+      assert.equal(r2[0]?.animaArtist, true);
+      assert.equal(r2[0]?.animaRank, 1561);
+      assert.equal(formatTagForModel(r2[0]!, "anima"), "@ask \\(askzy\\)");
+      assert.equal(formatTagForModel(r2[0]!, "novelai"), "artist:ask (askzy)");
+
+      // Taxonomy redirect: Danbooru tag redirects to Gelbooru spelling for format="anima"
+      const r3 = idx.lookup("dan_only_spelling", { format: "anima" });
+      assert.equal(r3[0]?.name, "gel_pref_spelling");
+      const r3Nai = idx.lookup("dan_only_spelling", { format: "novelai" });
+      assert.equal(r3Nai[0]?.name, "dan_only_spelling");
+
+      // animaArtistsOnly filter excludes non-Anima artists
+      const r4 = idx.lookup("artist", { category: "artist", animaArtistsOnly: true, format: "anima" });
+      assert.ok(r4.every((e) => e.animaArtist));
+
+      // FTS5 operator injection / punctuation never throws
+      for (const tricky of ['"unclosed', "OR AND NOT", "(fate)***", "fate/grand_order", ":::???"]) {
+        assert.doesNotThrow(() => idx.lookup(tricky, { format: "anima" }));
+      }
+      assert.equal(escapeComfyParens("a (b) \\(c\\)"), "a \\(b\\) \\(c\\)");
+      assert.equal(stripScoreTagsFromText("score_9, masterpiece, score_7, 1girl"), "masterpiece, 1girl");
+    } finally {
+      idx.close();
+    }
+  });
+
+  it("image_tags executes batch lookups with post counts, Anima badges, and alias notes", async () => {
+    const idx = buildFixtureTagIndex();
+    try {
+      const tool = createImageTagsTool(idx, { defaultFormat: "anima" });
+      const res = await tool.execute("tc-tags", {
+        queries: [
+          { q: "mordred pendragon", category: "character" },
+          { q: "askzy", category: "artist" },
+          { q: "new artist 2026", category: "artist" },
+          { q: "nonexistent_xyz_999", category: "character" },
+        ],
+      });
+      const text = (res.content[0] as { text: string }).text;
+      assert.ok(text.includes("`mordred \\(fate\\)`"), text);
+      assert.ok(text.includes("`@ask \\(askzy\\)`"), text);
+      assert.ok(text.includes("anima ✓ #1561"), text);
+      assert.ok(text.includes("not in anima 59k"), text);
+      assert.ok(text.includes("no matching tags found"), text);
+    } finally {
+      idx.close();
+    }
+  });
+
+  it("assembles structured Anima prompts with canonical ordering, auto-alias, escaping, weights & warnings", () => {
+    const idx = buildFixtureTagIndex();
+    try {
+      const out = assembleAnimaPrompt(
+        {
+          rating: "safe",
+          subject: "1girl, solo",
+          characters: ["mordred pendragon", "obscure char"],
+          series: ["fgo"],
+          artists: ["askzy", "(new artist 2026:1.4)"],
+          tags: ["score_9", "long_hair", "(glowing eyes:1.8)"],
+          description: "She stands on a balcony (at dusk). Warm city lights shine behind her.",
+          negative_prompt: "score_1, score_2, extra fingers",
+        },
+        {
+          tagIndex: idx,
+          defaultQualityPrefix: "masterpiece, best quality",
+          stripScoreTags: true,
+        },
+      );
+      assert.equal(
+        out.prompt,
+        "masterpiece, best quality, safe, 1girl, solo, mordred \\(fate\\), obscure char, fate/grand order, @ask \\(askzy\\), (@new artist 2026:1.4), long hair, (glowing eyes:1.8). She stands on a balcony \\(at dusk\\). Warm city lights shine behind her.",
+      );
+      assert.equal(out.negativePromptExtra, "extra fingers");
+      assert.ok(out.resolvedAliases.some((a) => a.includes("mordred pendragon")));
+      assert.ok(out.resolvedAliases.some((a) => a.includes("askzy")));
+      assert.ok(out.warnings.some((w) => w.includes("obscure char") && w.includes("low post count")));
+      assert.ok(out.warnings.some((w) => w.includes("new artist 2026") && w.includes("not in the Anima 2B 59k")));
+    } finally {
+      idx.close();
+    }
+  });
+
+  it("comfyui tool with promptPreset=anima sends assembled escaped prompt and surfaces tag notes", async () => {
+    const idx = buildFixtureTagIndex();
+    const ws = await fs.mkdtemp(path.join(os.tmpdir(), "miku-anima-preset-"));
+    let receivedPositive = "";
+    let receivedNegative = "";
+    const server = http.createServer(async (req, res) => {
+      if (req.url === "/prompt" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          prompt: Record<string, { inputs: { text?: string } }>;
+        };
+        receivedPositive = body.prompt["11"]?.inputs.text ?? "";
+        receivedNegative = body.prompt["12"]?.inputs.text ?? "";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: "p-anima-1" }));
+        return;
+      }
+      if (req.url === "/history/p-anima-1") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            "p-anima-1": {
+              status: { status_str: "success", completed: true },
+              outputs: { "1": { images: [{ filename: "out.png", subfolder: "", type: "temp" }] } },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/view?")) {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(TINY_PNG);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    setEgressGuardEnabled(false);
+
+    try {
+      const tool = createComfyUiImageTool(
+        {
+          workspaceRoot: ws,
+          fetchClient: makeStubFetchClient(),
+          downloadSizeLimit: 1024 * 1024,
+          inlineImageMaxBytes: 1024 * 1024,
+          inferenceImageOptions: DEFAULT_INFERENCE_OPTS,
+        },
+        {
+          toolName: "image_anima",
+          chains: { default: makeChain({ id: "anima-aesthetic-v1.1", provider: "comfyui", endpoint: `http://127.0.0.1:${port}`, api_key: "" }) },
+          defaultAlias: "default",
+          workflowTemplate: {
+            "11": { inputs: { text: "{{prompt}}" } },
+            "12": { inputs: { text: "{{negative_prompt}}" } },
+            "19": { inputs: { seed: "{{seed}}", width: "{{width}}", height: "{{height}}" } },
+          },
+          defaultNegativePrompt: "worst quality, low quality",
+          promptPreset: "anima",
+          stripScoreTags: true,
+          defaultQualityPrefix: "masterpiece, best quality",
+          tagIndex: idx,
+          pollIntervalMs: 20,
+        },
+      );
+      const res = await tool.execute("tc-anima-struct", {
+        rating: "safe",
+        subject: "1girl, solo",
+        characters: ["mordred pendragon"],
+        artists: ["askzy"],
+        tags: ["score_9", "rainy night"],
+        negative_prompt: "score_1, blurry",
+      });
+      assert.equal(
+        receivedPositive,
+        "masterpiece, best quality, safe, 1girl, solo, mordred \\(fate\\), @ask \\(askzy\\), rainy night",
+      );
+      assert.equal(receivedNegative, "worst quality, low quality, blurry");
+      const text = (res.content[0] as { text: string }).text;
+      assert.ok(text.includes("final prompt:"), text);
+      assert.ok(text.includes("auto-resolved tags:"), text);
+    } finally {
+      server.close();
+      idx.close();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("handles adversarial edge cases: bad_tag sink, comma-packed arrays, weighted aliases, score_N_up, legacy/empty DB & prototype keys", () => {
+    // 1. bad_tag sink alias is ignored so valid tags are not hijacked
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE tags (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        display TEXT NOT NULL,
+        category TEXT NOT NULL,
+        gelbooru_count INTEGER NOT NULL DEFAULT 0,
+        danbooru_count INTEGER NOT NULL DEFAULT 0,
+        post_count INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL,
+        anima_artist INTEGER NOT NULL DEFAULT 0,
+        anima_rank INTEGER NOT NULL DEFAULT 0,
+        aliases_text TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE aliases (
+        alias TEXT NOT NULL,
+        alias_display TEXT NOT NULL,
+        target_name TEXT NOT NULL,
+        source TEXT NOT NULL,
+        PRIMARY KEY (alias, source)
+      );
+      INSERT INTO meta VALUES ('total_tags', '3'), ('anima_artists', '0');
+      INSERT INTO tags (name, display, category, gelbooru_count, danbooru_count, post_count, source) VALUES
+        ('bad_tag', 'bad tag', 'general', 99999, 0, 99999, 'gelbooru'),
+        ('alarmed', 'alarmed', 'general', 0, 5000, 5000, 'danbooru'),
+        ('holding_umbrella', 'holding umbrella', 'general', 4000, 4000, 4000, 'both'),
+        ('holding', 'holding', 'general', 90000, 90000, 90000, 'both');
+      INSERT INTO aliases VALUES ('alarmed', 'alarmed', 'bad_tag', 'gelbooru');
+      CREATE VIRTUAL TABLE tags_fts USING fts5(display, aliases_text, content='tags', content_rowid='id', tokenize="unicode61 tokenchars '@/-'");
+      INSERT INTO tags_fts(tags_fts) VALUES('rebuild');
+    `);
+    const sinkIdx = new BooruTagIndex(db);
+    try {
+      const rAlarmed = sinkIdx.lookup("alarmed", { format: "anima" });
+      assert.equal(rAlarmed[0]?.name, "alarmed");
+      assert.ok(!rAlarmed.some((e) => e.name === "bad_tag"));
+
+      // FTS5 OR fallback must NOT pollute when exact/AND already matched
+      const rUmbrella = sinkIdx.lookup("holding umbrella", { format: "anima", limit: 5 });
+      assert.equal(rUmbrella.length, 1);
+      assert.equal(rUmbrella[0]?.name, "holding_umbrella");
+    } finally {
+      sinkIdx.close();
+    }
+
+    // 2. Comma-packed weighted tokens, weighted character alias, score_N_up & leading whitespace
+    const idx = buildFixtureTagIndex();
+    try {
+      assert.equal(stripScoreTagsFromText("  score_9, score_8_up, , 1girl"), "1girl");
+      const assembled = assembleAnimaPrompt(
+        {
+          subject: "score_9, 1girl, solo",
+          characters: ["(saber:1.5)"],
+          artists: ["askzy, (new artist 2026:1.3)"],
+          tags: ["(glowing eyes:1.5), (red dress:1.3)", "score_7_up, long hair"],
+        },
+        { tagIndex: idx, stripScoreTags: true },
+      );
+      assert.equal(
+        assembled.prompt,
+        "1girl, solo, (saber \\(fate\\):1.5), @ask \\(askzy\\), (@new artist 2026:1.3), (glowing eyes:1.5), (red dress:1.3), long hair",
+      );
+      assert.ok(assembled.resolvedAliases.some((a) => a.includes("saber") && a.includes("saber (fate)")));
+    } finally {
+      idx.close();
+    }
+
+    // 3. Legacy DB without anima_rank column works cleanly
+    const legacyDb = new Database(":memory:");
+    legacyDb.exec(`
+      CREATE TABLE tags (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        display TEXT NOT NULL,
+        category TEXT NOT NULL,
+        gelbooru_count INTEGER NOT NULL DEFAULT 0,
+        danbooru_count INTEGER NOT NULL DEFAULT 0,
+        post_count INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL,
+        anima_artist INTEGER NOT NULL DEFAULT 0,
+        aliases_text TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE aliases (alias TEXT, alias_display TEXT, target_name TEXT, source TEXT);
+      INSERT INTO tags (name, display, category, post_count, source, anima_artist) VALUES ('ciloranko', 'ciloranko', 'artist', 1000, 'both', 1);
+      CREATE VIRTUAL TABLE tags_fts USING fts5(display, aliases_text, content='tags', content_rowid='id');
+      INSERT INTO tags_fts(tags_fts) VALUES('rebuild');
+    `);
+    const legacyIdx = new BooruTagIndex(legacyDb);
+    try {
+      const r = legacyIdx.lookup("ciloranko", { category: "artist", format: "anima" });
+      assert.equal(r[0]?.name, "ciloranko");
+      assert.equal(r[0]?.animaRank, 0);
+    } finally {
+      legacyIdx.close();
+    }
+
+    // 4. Empty DB (0 columns in tags) throws on construction
+    const emptyDb = new Database(":memory:");
+    assert.throws(() => new BooruTagIndex(emptyDb), /missing required ['"]tags['"] table/i);
+    emptyDb.close();
+
+    // 5. substituteComfyWorkflow ignores Object.prototype keys like "{{toString}}"
+    const subProto = substituteComfyWorkflow(
+      { "1": { inputs: { text: "{{toString}}" } } },
+      { prompt: "p", negativePrompt: "n", width: 832, height: 1216, seed: 1 },
+    );
+    assert.equal((subProto["1"] as { inputs: { text: string } }).inputs.text, "{{toString}}");
   });
 });

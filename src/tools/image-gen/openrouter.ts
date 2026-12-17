@@ -112,8 +112,8 @@ export function createOpenRouterImageTool(
         Type.Array(Type.String({ minLength: 1 }), {
           maxItems: maxInputImages,
           description:
-            `Optional reference images to edit or compose from (1–${maxInputImages} workspace paths or http(s) URLs). ` +
-            "Passing images switches to edit/image-to-image mode.",
+            `Optional reference images to guide generation, compose from, or edit (1–${maxInputImages} workspace paths or http(s) URLs). ` +
+            "Prefer passing reference images whenever targeting a specific character, outfit, object, or visual look.",
         }),
       ),
       aspect_ratio: Type.Optional(

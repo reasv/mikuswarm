@@ -432,6 +432,9 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
   for (const name of imageGenRegistry.toolNames) {
     if (name !== "image_generate") registerToolEffect(name, "repeatable");
   }
+  if (imageGenRegistry.tagToolName) {
+    registerToolEffect(imageGenRegistry.tagToolName, "redo_safe");
+  }
   const imageGenToolNameSet = new Set(imageGenRegistry.toolNames);
   let imageGenUserLimitEngine: ImageGenUserLimitEngine | undefined;
   const sessionImageLimitCtx = new Map<string, UserLimitContext>();
@@ -10707,6 +10710,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
           await manager.shutdown({ stop: stopOnShutdown });
         }
         await storage.waitForIdle();
+        imageGenRegistry.tagIndex?.close();
         storage.close();
         logger.info("runtime_stopped");
       })();

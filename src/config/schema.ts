@@ -2355,6 +2355,19 @@ const ImageGenToolConfigSchema = StrictObject({
     ),
   ),
   poll_interval_ms: Type.Optional(Type.Integer({ minimum: 200, maximum: 30000 })),
+  // Optional structured prompt preset for tag-based ComfyUI models (default off).
+  prompt_preset: Type.Optional(Type.Literal("anima")),
+  strip_score_tags: Type.Optional(Type.Boolean()),
+  default_quality_prefix: Type.Optional(Type.String()),
+});
+
+const ImageGenTagIndexSchema = StrictObject({
+  enabled: Type.Optional(Type.Boolean()),
+  db_path: Type.String({ minLength: 1 }),
+  tool_name: Type.Optional(Type.String({ minLength: 1 })),
+  default_format: Type.Optional(
+    Type.Union([Type.Literal("anima"), Type.Literal("novelai"), Type.Literal("booru")]),
+  ),
 });
 
 const ImageGenSchema = StrictObject({
@@ -2372,6 +2385,7 @@ const ImageGenSchema = StrictObject({
     }),
   ),
   tools: Type.Optional(Type.Record(Type.String({ minLength: 1 }), ImageGenToolConfigSchema)),
+  tag_index: Type.Optional(ImageGenTagIndexSchema),
   timeout_ms: Type.Optional(Type.Number({ minimum: 1000 })),
   // Gemini emits the image as output tokens; this must be high or generation is
   // truncated before any image is produced (see src/tools/image-gen.ts).

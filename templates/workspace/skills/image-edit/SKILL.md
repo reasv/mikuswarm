@@ -13,6 +13,17 @@ requires_any_tools:
 
 ## Quick Reference
 
+Reference-guided generation (prefer passing 1–3 reference images in `images[]` whenever targeting a specific character, outfit, or visual look — not only for in-place edits):
+
+```json
+{
+  "prompt": "Use the character's face, hairstyle, and overall design from the first image, but draw them in a completely new pose and setting: sitting by a sunlit café window wearing a dark wool coat.",
+  "images": ["refs/character.png"],
+  "aspect_ratio": "2:3",
+  "image_size": "2K"
+}
+```
+
 Edit an image (pass `images` + clear natural-language edit instruction):
 
 ```json
