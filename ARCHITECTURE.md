@@ -702,6 +702,7 @@ Optional return payloads: `react` returns the resolved display string the platfo
 - `html` parameter: present iff `capabilities.formatting === "html"` (Matrix: always included)
 - `as_voice` parameter: present iff `capabilities.voiceMessages` (Matrix: always included)
 - `media` parameter: absent when `maxAttachmentsPerMessage === 0` (IRC without a media host, §6d "Hosted attachments"); plain string for single-attachment providers (`maxAttachmentsPerMessage === 1`); `string | string[]` union with `maxItems` for multi-attachment providers
+- Strict schema: `additionalProperties: false` on `send_message` (and cross-channel `send_dm` / `send_to_channel`), so unknown keys (e.g. a hallucinated `path` instead of `media`) fail tool-argument validation before execution rather than silently dropping attachments; wrapper-injected arguments (`override_checks`, `analysis`) stay valid because their schema helpers add them to `properties` while preserving `additionalProperties: false`
 - Chunking limit: `capabilities.maxMessageChars` (Matrix: 4000, same as the previous hardcode)
 - HTML send byte cap: `capabilities.maxContentBytes` (Matrix: 60 000; absent on providers with no per-event byte limit, falls back to 60 000)
 

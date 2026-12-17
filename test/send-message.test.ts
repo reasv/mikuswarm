@@ -3,8 +3,11 @@ import test from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 
 import { createSendMessageTool, type SendMessageToolContext } from "../src/tools/send-message.js";
+import { addOverrideArgumentToSchema } from "../src/checks/revise.js";
+import { wrapToolWithAnalysisStripping } from "../src/agent/openai-prefill.js";
 import type {
   IChatProvider,
   DeliveryReceipt,
@@ -153,4 +156,88 @@ test("text + media send delivers the attachment on the first chunk", async () =>
     assert.equal(calls[0].message.body, "here it is");
     assert.equal(calls[0].message.attachments?.length, 1);
   });
+});
+
+test("schema rejects unknown arguments like path instead of silently dropping attachments", () => {
+  const { provider } = makeProvider();
+  const tool = createSendMessageTool({
+    provider,
+    target: { provider: "matrix", timelineKey: "matrix:bot:room:!r:hs" },
+    timeline: makeTimeline(),
+    agentSessionId: "sess-strict",
+  });
+
+  // Valid call with `media` passes validation.
+  assert.doesNotThrow(() =>
+    validateToolArguments(tool, {
+      type: "toolCall",
+      id: "c1",
+      name: "send_message",
+      arguments: {
+        message: "here it is",
+        media: "cards/character/example.png",
+        is_reply: true,
+        reply_to_id: "$evt1",
+        final: true,
+      },
+    }),
+  );
+
+  // Unknown key `path` (hallucinated instead of `media`) must fail validation
+  // before execute() so the attachment is never silently dropped.
+  assert.throws(
+    () =>
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "c2",
+        name: "send_message",
+        arguments: {
+          message: "here it is",
+          path: "cards/character/example.png",
+          is_reply: true,
+          reply_to_id: "$evt1",
+          final: true,
+        },
+      }),
+    /additional properties/i,
+  );
+
+  // Wrapper-injected arguments (`analysis` and `override_checks`) remain
+  // accepted when added to the schema, while unknown keys are still rejected.
+  const prefilled = wrapToolWithAnalysisStripping(tool);
+  const gated = {
+    ...prefilled,
+    parameters: addOverrideArgumentToSchema(prefilled.parameters) as typeof prefilled.parameters,
+  };
+  assert.doesNotThrow(() =>
+    validateToolArguments(gated, {
+      type: "toolCall",
+      id: "c3",
+      name: "send_message",
+      arguments: {
+        analysis: "Plan: attach card",
+        message: "here it is",
+        media: "cards/character/example.png",
+        is_reply: false,
+        final: true,
+        override_checks: ["style_em_dash"],
+      },
+    }),
+  );
+  assert.throws(
+    () =>
+      validateToolArguments(gated, {
+        type: "toolCall",
+        id: "c4",
+        name: "send_message",
+        arguments: {
+          analysis: "Plan: attach card",
+          message: "here it is",
+          path: "cards/character/example.png",
+          is_reply: false,
+          final: true,
+        },
+      }),
+    /additional properties/i,
+  );
 });

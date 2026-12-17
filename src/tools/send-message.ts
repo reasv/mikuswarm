@@ -167,19 +167,22 @@ export function createSendMessageTool(context: SendMessageToolContext): AgentToo
     // the chat message, so it leaves no rollout state worth continuing.
     resumeWorkExempt: true,
     description: `Send a message to the current ${t.providerName} ${t.channelNoun}. You must explicitly decide whether the message is a reply.`,
-    parameters: Type.Object({
-      message: Type.String({ description: `Message text. Can be empty string if sending media only. ${t.mentionNote}` }),
-      ...(caps?.formatting === "html"
-        ? { html: Type.Optional(Type.String({ description: "Optional HTML body. If omitted, HTML is generated automatically when the message contains :shortcode: emoji or @user:server mentions." })) }
-        : {}),
-      is_reply: Type.Boolean({ description: "Whether this message is an explicit reply to another message. Set to false for standalone messages." }),
-      reply_to_id: Type.Optional(Type.String({ description: `${t.messageIdFmt} to reply to. Required when is_reply is true.` })),
-      ...(mediaParam ? { media: mediaParam } : {}),
-      ...(caps?.voiceMessages
-        ? { as_voice: Type.Optional(Type.Boolean({ description: "When true, sends the media attachment as a voice message (audio only). Requires media to be set to an audio file." })) }
-        : {}),
-      final: Type.Boolean({ description: "Whether this is the final message of your turn. Set true if you are done — sending the message ends your turn. Set false ONLY when you will keep working and send more this turn (e.g. a progress update before a multi-step tool sequence); your turn stays open. There is no default — you must decide every time, just like is_reply." }),
-    }),
+    parameters: Type.Object(
+      {
+        message: Type.String({ description: `Message text. Can be empty string if sending media only. ${t.mentionNote}` }),
+        ...(caps?.formatting === "html"
+          ? { html: Type.Optional(Type.String({ description: "Optional HTML body. If omitted, HTML is generated automatically when the message contains :shortcode: emoji or @user:server mentions." })) }
+          : {}),
+        is_reply: Type.Boolean({ description: "Whether this message is an explicit reply to another message. Set to false for standalone messages." }),
+        reply_to_id: Type.Optional(Type.String({ description: `${t.messageIdFmt} to reply to. Required when is_reply is true.` })),
+        ...(mediaParam ? { media: mediaParam } : {}),
+        ...(caps?.voiceMessages
+          ? { as_voice: Type.Optional(Type.Boolean({ description: "When true, sends the media attachment as a voice message (audio only). Requires media to be set to an audio file." })) }
+          : {}),
+        final: Type.Boolean({ description: "Whether this is the final message of your turn. Set true if you are done — sending the message ends your turn. Set false ONLY when you will keep working and send more this turn (e.g. a progress update before a multi-step tool sequence); your turn stays open. There is no default — you must decide every time, just like is_reply." }),
+      },
+      { additionalProperties: false },
+    ),
     execute: async (_toolCallId, params) => {
       const args = params as {
         message: string;

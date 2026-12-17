@@ -322,31 +322,34 @@ function createSendDmTool(
             { description: "Media attachment(s): a single path/URL, or an array of paths/URLs." },
           ))
         : Type.Optional(Type.String({ description: "Path to local file (relative to workspace) or URL to send as media attachment." }));
-      return Type.Object({
-        user: Type.String({
-          description:
-            "Exact stable user id (@user:server for Matrix, snowflake for Discord, network/nick for IRC). " +
-            "Any string is accepted; an inexact match returns resolution candidates instead of sending.",
-        }),
-        message: Type.Optional(Type.String({
-          description: "Message body. Required unless message_ref is given.",
-        })),
-        message_ref: Type.Optional(Type.String({
-          description:
-            "Handle from a prior send_dm or send_to_channel resolution error (e.g. \"m1\"). " +
-            "Re-sends the stashed body and media. `message` wins when both are given.",
-        })),
-        context_note: Type.String({
-          minLength: 1,
-          description:
-            "Required 1–2 sentence note: what prompted this DM and whether/where a reply should be relayed back. " +
-            "Never sent to the recipient — stored locally as context for the DM session.",
-        }),
-        media: mediaParam,
-        ...(caps?.voiceMessages
-          ? { as_voice: Type.Optional(Type.Boolean({ description: "When true, sends the media attachment as a voice message (audio only). Requires media to be set to an audio file." })) }
-          : {}),
-      });
+      return Type.Object(
+        {
+          user: Type.String({
+            description:
+              "Exact stable user id (@user:server for Matrix, snowflake for Discord, network/nick for IRC). " +
+              "Any string is accepted; an inexact match returns resolution candidates instead of sending.",
+          }),
+          message: Type.Optional(Type.String({
+            description: "Message body. Required unless message_ref is given.",
+          })),
+          message_ref: Type.Optional(Type.String({
+            description:
+              "Handle from a prior send_dm or send_to_channel resolution error (e.g. \"m1\"). " +
+              "Re-sends the stashed body and media. `message` wins when both are given.",
+          })),
+          context_note: Type.String({
+            minLength: 1,
+            description:
+              "Required 1–2 sentence note: what prompted this DM and whether/where a reply should be relayed back. " +
+              "Never sent to the recipient — stored locally as context for the DM session.",
+          }),
+          media: mediaParam,
+          ...(caps?.voiceMessages
+            ? { as_voice: Type.Optional(Type.Boolean({ description: "When true, sends the media attachment as a voice message (audio only). Requires media to be set to an audio file." })) }
+            : {}),
+        },
+        { additionalProperties: false },
+      );
     })(),
     execute: async (_toolCallId, params) => {
       const args = params as {
@@ -711,28 +714,31 @@ function createSendToChannelTool(
             { description: "Media attachment(s): a single path/URL, or an array of paths/URLs." },
           ))
         : Type.Optional(Type.String({ description: "Path to local file (relative to workspace) or URL to send as media attachment." }));
-      return Type.Object({
-        channel: Type.String({
-          description:
-            "Full timeline key of the destination channel (e.g. \"matrix:myaccount:room:!abc:example.org\"). " +
-            "Unknown or unjoined channels return an error listing valid targets. " +
-            "DM-kind keys are rejected — use send_dm instead.",
-        }),
-        message: Type.Optional(Type.String({ description: "Message body. Required unless message_ref is given." })),
-        message_ref: Type.Optional(Type.String({
-          description: "Handle from a prior resolution error (e.g. \"m1\"). Re-sends stashed body and media.",
-        })),
-        context_note: Type.String({
-          minLength: 1,
-          description:
-            "Required 1–2 sentence note: what prompted this message and any relay expectations. " +
-            "Stored locally on the event — not sent to the channel.",
-        }),
-        media: mediaParam,
-        ...(caps?.voiceMessages
-          ? { as_voice: Type.Optional(Type.Boolean({ description: "When true, sends the media attachment as a voice message (audio only). Requires media to be set to an audio file." })) }
-          : {}),
-      });
+      return Type.Object(
+        {
+          channel: Type.String({
+            description:
+              "Full timeline key of the destination channel (e.g. \"matrix:myaccount:room:!abc:example.org\"). " +
+              "Unknown or unjoined channels return an error listing valid targets. " +
+              "DM-kind keys are rejected — use send_dm instead.",
+          }),
+          message: Type.Optional(Type.String({ description: "Message body. Required unless message_ref is given." })),
+          message_ref: Type.Optional(Type.String({
+            description: "Handle from a prior resolution error (e.g. \"m1\"). Re-sends stashed body and media.",
+          })),
+          context_note: Type.String({
+            minLength: 1,
+            description:
+              "Required 1–2 sentence note: what prompted this message and any relay expectations. " +
+              "Stored locally on the event — not sent to the channel.",
+          }),
+          media: mediaParam,
+          ...(caps?.voiceMessages
+            ? { as_voice: Type.Optional(Type.Boolean({ description: "When true, sends the media attachment as a voice message (audio only). Requires media to be set to an audio file." })) }
+            : {}),
+        },
+        { additionalProperties: false },
+      );
     })(),
     execute: async (_toolCallId, params) => {
       const args = params as {

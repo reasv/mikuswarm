@@ -20,6 +20,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 
 import { Storage } from "../src/storage/index.js";
 import { TimelineStore } from "../src/timeline/index.js";
@@ -1540,5 +1541,36 @@ test("send_to_channel: a send that fails after delivering a chunk is reported as
     sends = 1;
     const failed = await tool.execute("call2", { channel: "matrix:default:room:!other:s", message: "short", context_note: "test" }, undefined as never);
     assert.match(failed.content[0]!.text as string, /^error: failed to send/);
+  });
+});
+
+test("send_dm and send_to_channel reject unknown arguments like path", async () => {
+  await withStorage(async (storage, timeline) => {
+    const provider = stubProvider("matrix");
+    const ctx = makeCcCtx({ storage, timeline, provider, providers: new Map([["matrix", provider]]) });
+    const tools = createCrossChannelTools(ctx);
+    const sendDm = tools.find((t) => t.name === "send_dm")!;
+    const sendToChannel = tools.find((t) => t.name === "send_to_channel")!;
+
+    assert.throws(
+      () =>
+        validateToolArguments(sendDm, {
+          type: "toolCall",
+          id: "dm-bad",
+          name: "send_dm",
+          arguments: { user: "@bob:example.org", message: "hi", context_note: "n", path: "card.png" },
+        }),
+      /additional properties/i,
+    );
+    assert.throws(
+      () =>
+        validateToolArguments(sendToChannel, {
+          type: "toolCall",
+          id: "ch-bad",
+          name: "send_to_channel",
+          arguments: { channel: "matrix:default:room:!other:s", message: "hi", context_note: "n", path: "card.png" },
+        }),
+      /additional properties/i,
+    );
   });
 });
