@@ -347,11 +347,14 @@ const DEFAULT_IMAGE_GEN_TOOL_NAME = "image_generate";
         );
       }
 
+      let releaseReservation: (() => void) | undefined;
       if (context.checkUserLimit) {
         const verdict = context.checkUserLimit(toolName, tierLabel);
         if (!verdict.allowed) return textError(verdict.message);
+        releaseReservation = verdict.release;
       }
 
+      try {
       // Period-budget gate (spec USAGE-COST-LIMITS §6.3): refuse the paid call as
       // a tool error only when EVERY chain member of the chosen tier is over
       // budget — a model-scoped cap on the head just falls to the next member (§7).
@@ -400,7 +403,7 @@ const DEFAULT_IMAGE_GEN_TOOL_NAME = "image_generate";
         result = await runFetchWithFallback<GeminiResponse>(
           chain,
           {
-            consumer: `image_generate:${alias}`,
+            consumer: `${toolName}:${alias}`,
             priority: "interactive",
             scheduler: context.scheduler,
             isModelAvailable: context.isModelAvailable,
@@ -477,7 +480,11 @@ const DEFAULT_IMAGE_GEN_TOOL_NAME = "image_generate";
       // Usage may be null (gateway omitted usageMetadata) — then nothing is
       // recorded (the call left no measurable spend). Never touches the §8b
       // session counters (§4 invariant).
-      const usage = parseGeminiUsage(result.usageMetadata, 1);
+      const usage =
+        parseGeminiUsage(result.usageMetadata, 1) ??
+        (context.checkUserLimit
+          ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, images: 1 }
+          : null);
       if (usage && context.recordToolUsage && billed) {
         // Attributed to the member actually billed (spec MODEL-FALLBACK §2.2/§6.1).
         const cost = computeUsageCost(costRatesOf(billed.config), usage).total;
@@ -553,6 +560,9 @@ const DEFAULT_IMAGE_GEN_TOOL_NAME = "image_generate";
           caption: extracted.text ?? null,
         },
       };
+      } finally {
+        releaseReservation?.();
+      }
     },
   };
 }

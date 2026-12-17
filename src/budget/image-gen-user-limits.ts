@@ -3,11 +3,13 @@
 //
 // Sibling to UserLimitEngine for image-generation tools: per-user / shared-pool
 // count (`max_images`) and spend (`max_usd`) caps + explicit tool access
-// tiering (`allowed_tools`), seeded lazily from existing `usage_events` rows
-// (zero schema migrations) and incremented in-memory on every image tool call.
+// tiering (`allowed_tools`), seeded from existing `usage_events` rows (zero
+// schema migrations), with synchronous in-flight slot reservation and live
+// rolling-window evaluation.
 // =============================================================================
 
 import type { UsageCostFilter } from "../storage/database.js";
+import { channelIdFromTimelineKey } from "../storage/timeline-key.js";
 import { compileGlob, renderPartition, type UserLimitContext } from "./user-limits.js";
 import { isValidTimeZone, parseDuration, resolveWindow, type WindowSpec } from "./window.js";
 
@@ -39,6 +41,8 @@ export interface RawImageGenUserLimitRule {
   limits?: RawImageGenLimitConstraint[];
 }
 
+export type ImageGenPartitionKind = "user" | "room" | "space" | "global";
+
 export interface NormalizedImageGenConstraint {
   index: number;
   tools?: string[];
@@ -47,6 +51,7 @@ export interface NormalizedImageGenConstraint {
   maxUsd?: number;
   window: WindowSpec;
   partition: string;
+  partitionKind: ImageGenPartitionKind;
   shared: boolean;
 }
 
@@ -67,6 +72,7 @@ export interface NormalizeImageGenUserLimitsOptions {
   agentAccountPrefixes?: ReadonlyMap<string, string[]>;
   knownAccountPrefixes?: ReadonlySet<string>;
   knownImageTools?: ReadonlySet<string>;
+  knownModelIds?: ReadonlySet<string>;
 }
 
 export interface NormalizeImageGenUserLimitsResult {
@@ -78,6 +84,22 @@ function toStringArray(v: string | string[] | undefined): string[] | undefined {
   if (v === undefined) return undefined;
   const arr = Array.isArray(v) ? v : [v];
   return arr.length > 0 ? arr : undefined;
+}
+
+function normalizePartition(raw: string | undefined, label: string): {
+  partition: string;
+  kind: ImageGenPartitionKind;
+} {
+  const p = (raw ?? "{user_id}").trim() || "{user_id}";
+  if (p === "{user_id}") return { partition: "{user_id}", kind: "user" };
+  if (p === "{room_id}" || p === "{channel_id}") return { partition: "{room_id}", kind: "room" };
+  if (p === "{space_id}" || p === "{server_id}") return { partition: "{space_id}", kind: "space" };
+  if (/\{[^}]+\}/.test(p)) {
+    throw new Error(
+      `${label}.partition "${p}" uses an unsupported template; supported values are "{user_id}", "{room_id}"/"{channel_id}", "{space_id}"/"{server_id}", or a static pool name like "all-users".`,
+    );
+  }
+  return { partition: p, kind: "global" };
 }
 
 export function normalizeImageGenUserLimits(
@@ -94,7 +116,6 @@ export function normalizeImageGenUserLimits(
     const raw = rawRules[i]!;
     const label = `image_gen_user_limits[${i}]`;
 
-    // Agent/account prefix resolution (same contract as normalizeUserLimits).
     let timelineKeyPrefixes: string[] | undefined;
     const agents = toStringArray(raw.agent);
     const accounts = toStringArray(raw.account);
@@ -127,7 +148,7 @@ export function normalizeImageGenUserLimits(
     if (allowedTools && opts.knownImageTools) {
       for (const t of allowedTools) {
         if (!opts.knownImageTools.has(t)) {
-          warnings.push(`${label}.allowed_tools names "${t}", which is not a registered image tool.`);
+          warnings.push(`${label}.allowed_tools names "${t}", which is not a configured image tool.`);
         }
       }
     }
@@ -153,7 +174,16 @@ export function normalizeImageGenUserLimits(
       if (tools && opts.knownImageTools) {
         for (const t of tools) {
           if (!opts.knownImageTools.has(t)) {
-            warnings.push(`${cLabel} references "${t}", which is not a registered image tool.`);
+            warnings.push(`${cLabel} references "${t}", which is not a configured image tool.`);
+          }
+        }
+      }
+
+      const models = rc.models && rc.models.length > 0 ? [...new Set(rc.models)] : undefined;
+      if (models && opts.knownModelIds) {
+        for (const m of models) {
+          if (!opts.knownModelIds.has(m)) {
+            warnings.push(`${cLabel}.models references unknown model "${m}".`);
           }
         }
       }
@@ -181,16 +211,17 @@ export function normalizeImageGenUserLimits(
         window = { type: "rolling", durationMs, duration };
       }
 
-      const partition = rc.partition?.trim() || "{user_id}";
+      const { partition, kind } = normalizePartition(rc.partition, cLabel);
       constraints.push({
         index: c,
         tools,
-        models: rc.models && rc.models.length > 0 ? [...new Set(rc.models)] : undefined,
+        models,
         maxImages: rc.max_images,
         maxUsd: rc.max_usd,
         window,
         partition,
-        shared: partition !== "{user_id}",
+        partitionKind: kind,
+        shared: kind !== "user",
       });
     }
 
@@ -221,13 +252,11 @@ export interface ImageToolQuotaSummary {
   toolName: string;
   skill?: string;
   allowed: boolean;
-  /** Remaining images in the tightest image-count cap (null = uncapped by count). */
   remainingImages: number | null;
   maxImages: number | null;
-  /** Remaining USD in the tightest USD cap (null = uncapped by USD). */
   remainingUsd: number | null;
   maxUsd: number | null;
-  /** Earliest reset timestamp (ms epoch) if currently blocked, else undefined. */
+  /** Latest reset timestamp (ms epoch) across all currently blocking constraints. */
   resetsAt?: number;
   blockedReason?: string;
 }
@@ -242,7 +271,7 @@ export interface ImageGenUserLimitCheckResult {
 export type ImageGenUserLimitGate = (
   toolName: string,
   logicalModelId: string,
-) => { allowed: true } | { allowed: false; message: string };
+) => { allowed: true; release?: () => void } | { allowed: false; message: string };
 
 // ─── Engine ───────────────────────────────────────────────────────────────────
 
@@ -264,6 +293,7 @@ export interface ImageGenUserLimitEngineOptions {
   rules: NormalizedImageGenUserLimitRule[];
   sumUsageCost: (filter: UsageCostFilter) => number;
   sumUsageImages: (filter: UsageCostFilter) => number;
+  minUsageTs?: (filter: UsageCostFilter) => number | null;
   now?: () => number;
   formatResetsAt?: (tsMs: number) => string;
 }
@@ -271,8 +301,12 @@ export interface ImageGenUserLimitEngineOptions {
 export class ImageGenUserLimitEngine {
   private readonly compiled: CompiledRule[];
   private readonly meters = new Map<string, MeterState>();
+  /** In-flight image reservations keyed by meterKey, guarding concurrent calls. */
+  private readonly inFlight = new Map<string, number>();
   private readonly now: () => number;
   private readonly formatResetsAt: (tsMs: number) => string;
+  /** True when any rule matches `space` or partitions by `{space_id}`/`{server_id}`. */
+  readonly usesSpace: boolean;
 
   constructor(private readonly options: ImageGenUserLimitEngineOptions) {
     this.now = options.now ?? Date.now;
@@ -283,6 +317,11 @@ export class ImageGenUserLimitEngine {
       roomMatchers: rule.room?.map(compileGlob),
       spaceMatchers: rule.space?.map(compileGlob),
     }));
+    this.usesSpace = options.rules.some(
+      (r) =>
+        (r.space && r.space.length > 0) ||
+        r.constraints.some((c) => c.partitionKind === "space"),
+    );
   }
 
   hasRules(): boolean {
@@ -296,27 +335,15 @@ export class ImageGenUserLimitEngine {
   ): NormalizedImageGenUserLimitRule | undefined {
     if (!ctx || this.compiled.length === 0) return undefined;
     for (const c of this.compiled) {
-      if (c.rule.timelineKeyPrefixes && c.rule.timelineKeyPrefixes.length > 0) {
-        if (!timelineKey) continue;
-        const prefixHit = c.rule.timelineKeyPrefixes.some((p) => timelineKey.startsWith(`${p}:`));
-        if (!prefixHit) continue;
-      }
-      if (c.userMatchers && !c.userMatchers.some((m) => m(ctx.userId))) continue;
-      if (c.roomMatchers && (!ctx.roomId || !c.roomMatchers.some((m) => m(ctx.roomId!)))) continue;
-      if (
-        c.spaceMatchers &&
-        (!ctx.spaceIds || !ctx.spaceIds.some((sid) => c.spaceMatchers!.some((m) => m(sid))))
-      ) {
-        continue;
-      }
-      return c.rule;
+      if (ruleMatchesScope(c, ctx, timelineKey)) return c.rule;
     }
     return undefined;
   }
 
   /**
-   * Synchronously record a completed image tool usage event into all currently
-   * cached matching meters (and keep counters hot without re-querying SQLite).
+   * Synchronously record a completed image tool usage event into all covering
+   * calendar meters (re-seeding synchronously on miss/rollover before the async
+   * ledger write settles so no event is dropped across window boundaries).
    */
   record(event: {
     ts?: number;
@@ -337,30 +364,58 @@ export class ImageGenUserLimitEngine {
 
     const ts = event.ts ?? this.now();
     const userId = event.triggerSenderId ?? undefined;
-    const roomId = event.roomId ?? extractRoomFromTimelineKey(event.timelineKey ?? undefined);
+    const roomId = event.roomId ?? channelIdFromTimelineKey(event.timelineKey ?? undefined);
     const spaceIds = event.spaceId ? [event.spaceId] : undefined;
     const ctx: UserLimitContext | undefined = userId ? { userId, roomId, spaceIds } : undefined;
-    const rule = this.matchRule(ctx, event.timelineKey ?? undefined);
-    if (!rule || !ctx) return;
+    const timelineKey = event.timelineKey ?? undefined;
 
-    for (const constraint of rule.constraints) {
-      if (!constraintMatches(constraint, toolName, event.logicalModelId ?? undefined)) continue;
-      const partitionKey = renderPartition(constraint.partition, ctx);
-      const key = meterKeyOf(rule.order, constraint.index, partitionKey);
-      const state = this.meters.get(key);
-      if (!state) continue; // lazy — will seed fresh from SQLite on next check
-      if (ts >= state.resetsAt) {
-        this.meters.delete(key);
-        continue;
+    // 1. Update the matched rule's own meters (per-user, room, space, and global).
+    const matchedRule = this.matchRule(ctx, timelineKey);
+    const updatedKeys = new Set<string>();
+    if (matchedRule && ctx) {
+      for (const constraint of matchedRule.constraints) {
+        if (constraint.window.type === "rolling") continue; // rolling always queries SQLite live
+        if (!constraintMatches(constraint, toolName, event.logicalModelId ?? undefined)) continue;
+        const meterKey = this.meterKeyForConstraint(matchedRule, constraint, ctx);
+        if (!meterKey) continue;
+        this.incrementCalendarMeter(matchedRule, constraint, ctx, meterKey, ts, images, costUsd);
+        updatedKeys.add(meterKey);
       }
-      if (ts >= state.windowStart) {
-        state.images += images;
-        state.costUsd += costUsd;
+    }
+
+    // 2. Also increment any OTHER rule's already-cached global shared-pool meter
+    // whose timeline prefix + tool/model scope matches, so SQLite seed & live
+    // counters never drift when a higher-precedence VIP rule runs alongside a
+    // lower-precedence "all-users" pool.
+    for (const c of this.compiled) {
+      const rule = c.rule;
+      if (rule.timelineKeyPrefixes && rule.timelineKeyPrefixes.length > 0) {
+        if (!timelineKey || !rule.timelineKeyPrefixes.some((p) => timelineKey.startsWith(`${p}:`))) {
+          continue;
+        }
+      }
+      for (const constraint of rule.constraints) {
+        if (constraint.window.type === "rolling") continue;
+        if (constraint.partitionKind !== "global") continue;
+        if (!constraintMatches(constraint, toolName, event.logicalModelId ?? undefined)) continue;
+        const meterKey = meterKeyOf(rule.order, constraint.index, constraint.partition);
+        if (updatedKeys.has(meterKey)) continue;
+        const state = this.meters.get(meterKey);
+        if (!state) continue;
+        if (ts >= state.resetsAt) {
+          this.meters.delete(meterKey);
+          continue;
+        }
+        if (ts >= state.windowStart) {
+          state.images += images;
+          state.costUsd += costUsd;
+          updatedKeys.add(meterKey);
+        }
       }
     }
   }
 
-  /** Summarize status of a single tool for `(ctx, timelineKey)`. */
+  /** Summarize status of a single tool for `(ctx, timelineKey)` including in-flight slots. */
   summarizeTool(
     ctx: UserLimitContext | undefined,
     timelineKey: string | undefined,
@@ -397,35 +452,44 @@ export class ImageGenUserLimitEngine {
     let remainingUsd: number | null = null;
     let maxUsd: number | null = null;
     let blockedReason: string | undefined;
-    let resetsAt: number | undefined;
+    let latestBlockedReset: number | undefined;
 
     for (const constraint of rule.constraints) {
       if (!constraintMatches(constraint, entry.toolName, entry.logicalModelId)) continue;
-      const meter = this.getOrSeedMeter(rule, constraint, ctx);
+      const resolved = this.readConstraintState(rule, constraint, ctx);
+      if (!resolved) continue; // e.g. {room_id}/{space_id} partition with absent ctx value
+      const { state, meterKey } = resolved;
+      const inflight = this.inFlight.get(meterKey) ?? 0;
+      const effectiveImages = state.images + inflight;
+
       if (constraint.maxImages !== undefined) {
-        const rem = Math.max(0, constraint.maxImages - meter.images);
+        const rem = Math.max(0, constraint.maxImages - effectiveImages);
         if (remainingImages === null || rem < remainingImages) {
           remainingImages = rem;
           maxImages = constraint.maxImages;
         }
-        if (meter.images >= constraint.maxImages && !blockedReason) {
-          resetsAt = meter.resetsAt;
-          blockedReason =
-            `${entry.toolName} limit reached (${meter.images}/${constraint.maxImages} images, ` +
-            `resets ${this.formatResetsAt(meter.resetsAt)})`;
+        if (effectiveImages >= constraint.maxImages) {
+          if (latestBlockedReset === undefined || state.resetsAt > latestBlockedReset) {
+            latestBlockedReset = state.resetsAt;
+            blockedReason =
+              `${entry.toolName} limit reached (${effectiveImages}/${constraint.maxImages} images, ` +
+              `resets ${this.formatResetsAt(state.resetsAt)})`;
+          }
         }
       }
       if (constraint.maxUsd !== undefined) {
-        const rem = Math.max(0, constraint.maxUsd - meter.costUsd);
+        const rem = Math.max(0, constraint.maxUsd - state.costUsd);
         if (remainingUsd === null || rem < remainingUsd) {
           remainingUsd = rem;
           maxUsd = constraint.maxUsd;
         }
-        if (meter.costUsd >= constraint.maxUsd && !blockedReason) {
-          resetsAt = meter.resetsAt;
-          blockedReason =
-            `${entry.toolName} spend limit reached ($${meter.costUsd.toFixed(2)}/$${constraint.maxUsd.toFixed(2)}, ` +
-            `resets ${this.formatResetsAt(meter.resetsAt)})`;
+        if (state.costUsd >= constraint.maxUsd) {
+          if (latestBlockedReset === undefined || state.resetsAt > latestBlockedReset) {
+            latestBlockedReset = state.resetsAt;
+            blockedReason =
+              `${entry.toolName} spend limit reached ($${state.costUsd.toFixed(2)}/$${constraint.maxUsd.toFixed(2)}, ` +
+              `resets ${this.formatResetsAt(state.resetsAt)})`;
+          }
         }
       }
     }
@@ -438,12 +502,12 @@ export class ImageGenUserLimitEngine {
       maxImages,
       remainingUsd,
       maxUsd,
-      resetsAt,
+      resetsAt: latestBlockedReset,
       blockedReason,
     };
   }
 
-  /** Gate one tool call and return actionable alternatives if blocked. */
+  /** Gate one tool call without reserving a slot. */
   checkTool(
     ctx: UserLimitContext | undefined,
     timelineKey: string | undefined,
@@ -465,6 +529,50 @@ export class ImageGenUserLimitEngine {
       reason: summary.blockedReason,
       resetsAt: summary.resetsAt,
       alternatives,
+    };
+  }
+
+  /**
+   * Synchronously check AND reserve an in-flight image slot across all covering
+   * meters so concurrent/parallel tool calls cannot race past `max_images`.
+   * Caller MUST invoke `release()` in a `finally` block (after `recordToolUsage`).
+   */
+  reserveTool(
+    ctx: UserLimitContext | undefined,
+    timelineKey: string | undefined,
+    toolName: string,
+    logicalModelId: string,
+    catalog: readonly ImageToolCatalogEntry[],
+  ): { allowed: true; release: () => void } | { allowed: false; result: ImageGenUserLimitCheckResult } {
+    const check = this.checkTool(ctx, timelineKey, toolName, logicalModelId, catalog);
+    if (!check.allowed) {
+      return { allowed: false, result: check };
+    }
+
+    const rule = this.matchRule(ctx, timelineKey);
+    const reservedKeys: string[] = [];
+    if (rule && ctx) {
+      for (const constraint of rule.constraints) {
+        if (!constraintMatches(constraint, toolName, logicalModelId)) continue;
+        const meterKey = this.meterKeyForConstraint(rule, constraint, ctx);
+        if (!meterKey) continue;
+        this.inFlight.set(meterKey, (this.inFlight.get(meterKey) ?? 0) + 1);
+        reservedKeys.push(meterKey);
+      }
+    }
+
+    let released = false;
+    return {
+      allowed: true,
+      release: () => {
+        if (released) return;
+        released = true;
+        for (const k of reservedKeys) {
+          const next = (this.inFlight.get(k) ?? 0) - 1;
+          if (next <= 0) this.inFlight.delete(k);
+          else this.inFlight.set(k, next);
+        }
+      },
     };
   }
 
@@ -494,20 +602,21 @@ export class ImageGenUserLimitEngine {
   }
 
   /**
-   * Render a compact one-line live quota summary for all configured image tools,
+   * Render a compact one-line live quota summary for all active image tools,
    * injected into `load_skill` tool results (outside the cached system prompt).
+   * Returns `undefined` when there is no human user context (proactive/bot runs).
    */
   formatAvailabilityForUser(
     ctx: UserLimitContext | undefined,
     timelineKey: string | undefined,
     catalog: readonly ImageToolCatalogEntry[],
   ): string | undefined {
-    if (catalog.length === 0) return undefined;
+    if (!ctx || catalog.length === 0) return undefined;
     const parts = catalog.map((entry) => {
       const s = this.summarizeTool(ctx, timelineKey, entry);
       if (!s.allowed) {
         if (s.resetsAt) {
-          return `${s.toolName}: 0/${s.maxImages ?? "?"} left (resets ${this.formatResetsAt(s.resetsAt)})`;
+          return `${s.toolName}: ${formatQuotaBadge(s)} (resets ${this.formatResetsAt(s.resetsAt)})`;
         }
         return `${s.toolName}: unavailable for this user`;
       }
@@ -516,49 +625,133 @@ export class ImageGenUserLimitEngine {
     return `Image tool quotas for this user: ${parts.join(" | ")}.`;
   }
 
-  private getOrSeedMeter(
+  private meterKeyForConstraint(
     rule: NormalizedImageGenUserLimitRule,
     constraint: NormalizedImageGenConstraint,
     ctx: UserLimitContext,
-  ): MeterState {
-    const now = this.now();
-    const partitionKey = renderPartition(constraint.partition, ctx);
-    const key = meterKeyOf(rule.order, constraint.index, partitionKey);
-    const cached = this.meters.get(key);
-    if (cached && now < cached.resetsAt) {
-      return cached;
-    }
+  ): string | undefined {
+    if (constraint.partitionKind === "room" && !ctx.roomId) return undefined;
+    if (constraint.partitionKind === "space" && !ctx.spaceIds?.[0]) return undefined;
+    const partitionKey =
+      constraint.partitionKind === "global"
+        ? constraint.partition
+        : renderPartition(constraint.partition, ctx);
+    return meterKeyOf(rule.order, constraint.index, partitionKey);
+  }
 
-    const win = resolveWindow(constraint.window, now);
+  private buildSeedFilter(
+    rule: NormalizedImageGenUserLimitRule,
+    constraint: NormalizedImageGenConstraint,
+    ctx: UserLimitContext,
+    since: number,
+    until: number,
+  ): UsageCostFilter {
     const filter: UsageCostFilter = {
-      since: win.start,
-      until: win.resetsAt,
+      since,
+      until,
       classes: ["tool"],
       ...(constraint.tools ? { tools: constraint.tools } : {}),
       ...(constraint.models ? { models: constraint.models } : {}),
       ...(rule.timelineKeyPrefixes ? { timelineKeyPrefixes: rule.timelineKeyPrefixes } : {}),
     };
-    if (!constraint.shared) {
+    if (constraint.partitionKind === "user") {
       filter.triggerSenderIds = [ctx.userId];
-    } else if (constraint.partition === "{room_id}" && ctx.roomId) {
+    } else if (constraint.partitionKind === "room" && ctx.roomId) {
       filter.roomIds = [ctx.roomId];
-    } else if (constraint.partition === "{space_id}" && ctx.spaceIds?.[0]) {
+    } else if (constraint.partitionKind === "space" && ctx.spaceIds?.[0]) {
       filter.spaceIds = [ctx.spaceIds[0]];
     }
-    // For static shared partitions like "all-users" (not user/room/space scoped),
-    // the filter spans all matching tool rows in the window (and rule's timelineKeyPrefixes).
+    return filter;
+  }
 
-    const images = this.options.sumUsageImages(filter);
-    const costUsd = this.options.sumUsageCost(filter);
+  private readConstraintState(
+    rule: NormalizedImageGenUserLimitRule,
+    constraint: NormalizedImageGenConstraint,
+    ctx: UserLimitContext,
+  ): { state: MeterState; meterKey: string } | undefined {
+    const meterKey = this.meterKeyForConstraint(rule, constraint, ctx);
+    if (!meterKey) return undefined;
+
+    const now = this.now();
+    // Rolling windows always evaluate live against SQLite (no stale 2× cached lockouts).
+    if (constraint.window.type === "rolling") {
+      const since = now - constraint.window.durationMs;
+      const filter = this.buildSeedFilter(rule, constraint, ctx, since, now + 1);
+      const images = this.options.sumUsageImages(filter);
+      const costUsd = this.options.sumUsageCost(filter);
+      const oldestTs = this.options.minUsageTs?.(filter) ?? null;
+      const resetsAt = (oldestTs ?? now) + constraint.window.durationMs;
+      return {
+        meterKey,
+        state: { images, costUsd, windowStart: since, resetsAt },
+      };
+    }
+
+    const cached = this.meters.get(meterKey);
+    if (cached && now < cached.resetsAt) {
+      return { meterKey, state: cached };
+    }
+
+    const win = resolveWindow(constraint.window, now);
+    const filter = this.buildSeedFilter(rule, constraint, ctx, win.start, win.resetsAt);
     const state: MeterState = {
-      images,
-      costUsd,
+      images: this.options.sumUsageImages(filter),
+      costUsd: this.options.sumUsageCost(filter),
       windowStart: win.start,
       resetsAt: win.resetsAt,
     };
-    this.meters.set(key, state);
-    return state;
+    this.meters.set(meterKey, state);
+    return { meterKey, state };
   }
+
+  private incrementCalendarMeter(
+    rule: NormalizedImageGenUserLimitRule,
+    constraint: NormalizedImageGenConstraint,
+    ctx: UserLimitContext,
+    meterKey: string,
+    ts: number,
+    images: number,
+    costUsd: number,
+  ): void {
+    let state = this.meters.get(meterKey);
+    if (!state || ts >= state.resetsAt) {
+      // Seed synchronously BEFORE the async ledger insert settles so an event
+      // landing right after midnight / on a cold meter is never dropped.
+      const win = resolveWindow(constraint.window, ts);
+      const filter = this.buildSeedFilter(rule, constraint, ctx, win.start, win.resetsAt);
+      state = {
+        images: this.options.sumUsageImages(filter),
+        costUsd: this.options.sumUsageCost(filter),
+        windowStart: win.start,
+        resetsAt: win.resetsAt,
+      };
+      this.meters.set(meterKey, state);
+    }
+    if (ts >= state.windowStart && ts < state.resetsAt) {
+      state.images += images;
+      state.costUsd += costUsd;
+    }
+  }
+}
+
+function ruleMatchesScope(
+  c: CompiledRule,
+  ctx: UserLimitContext,
+  timelineKey: string | undefined,
+): boolean {
+  if (c.rule.timelineKeyPrefixes && c.rule.timelineKeyPrefixes.length > 0) {
+    if (!timelineKey) return false;
+    if (!c.rule.timelineKeyPrefixes.some((p) => timelineKey.startsWith(`${p}:`))) return false;
+  }
+  if (c.userMatchers && !c.userMatchers.some((m) => m(ctx.userId))) return false;
+  if (c.roomMatchers && (!ctx.roomId || !c.roomMatchers.some((m) => m(ctx.roomId!)))) return false;
+  if (
+    c.spaceMatchers &&
+    (!ctx.spaceIds || !ctx.spaceIds.some((sid) => c.spaceMatchers!.some((m) => m(sid))))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function constraintMatches(
@@ -590,11 +783,4 @@ function formatQuotaBadge(s: ImageToolQuotaSummary): string {
 
 function defaultFormatResetsAt(tsMs: number): string {
   return new Date(tsMs).toISOString().replace(".000Z", " UTC").replace("T", " ");
-}
-
-function extractRoomFromTimelineKey(timelineKey: string | undefined): string | undefined {
-  if (!timelineKey) return undefined;
-  const parts = timelineKey.split(":");
-  if (parts.length < 3) return undefined;
-  return parts.slice(2).join(":");
 }

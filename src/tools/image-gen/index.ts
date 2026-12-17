@@ -6,6 +6,12 @@ import type { AgentModelOverrides } from "../../agent/agent-model-overrides.js";
 import { resolveModelChain, type ModelChainEntry } from "../../agent/model-fallback.js";
 import type { Logger } from "../../observability/logger.js";
 import type { ImageToolCatalogEntry } from "../../budget/image-gen-user-limits.js";
+import {
+  IRREVERSIBLE_TOOLS,
+  REDO_SAFE_TOOL_NAMES,
+  REPEATABLE_TOOL_NAMES,
+  UNDOABLE_TOOL_NAMES,
+} from "../side-effects.js";
 import { createImageGenTool } from "../image-gen.js";
 import { createOpenRouterImageTool } from "./openrouter.js";
 import { createNovelAiImageTool } from "./novelai.js";
@@ -32,9 +38,18 @@ export interface PreparedImageGenRegistry {
   tools: PreparedImageGenTool[];
   /** Every active image tool name (including `image_generate` if legacy is enabled). */
   toolNames: string[];
+  /** Every configured `[image_gen.tools.*]` name (incl. soft-disabled), for limit validation. */
+  allConfiguredToolNames: string[];
 }
 
 const TOOL_NAME_RE = /^[a-z][a-z0-9_]*$/;
+
+const RESERVED_BUILTIN_TOOL_NAMES = new Set<string>([
+  ...REDO_SAFE_TOOL_NAMES,
+  ...REPEATABLE_TOOL_NAMES,
+  ...UNDOABLE_TOOL_NAMES,
+  ...IRREVERSIBLE_TOOLS,
+]);
 
 function chainHasApiKey(chain: readonly ModelChainEntry[]): boolean {
   return chain.some((m) => (m.config.api_key ?? "").trim().length > 0);
@@ -52,7 +67,7 @@ export function prepareImageGenRegistry(
 ): PreparedImageGenRegistry {
   const imageGen = config.image_gen;
   if (!imageGen) {
-    return { legacyEnabled: false, tools: [], toolNames: [] };
+    return { legacyEnabled: false, tools: [], toolNames: [], allConfiguredToolNames: [] };
   }
 
   const hasV2Tools = Object.keys(imageGen.tools ?? {}).length > 0;
@@ -72,7 +87,11 @@ export function prepareImageGenRegistry(
   }
 
   const tools: PreparedImageGenTool[] = [];
+  const allConfiguredToolNames: string[] = [];
+  if (legacyEnabled) allConfiguredToolNames.push("image_generate");
+
   for (const [toolName, toolCfg] of Object.entries(imageGen.tools ?? {})) {
+    allConfiguredToolNames.push(toolName);
     if (toolCfg.enabled === false) continue;
     if (!TOOL_NAME_RE.test(toolName)) {
       throw new Error(
@@ -82,6 +101,23 @@ export function prepareImageGenRegistry(
     if (toolName === "image_generate" && legacyEnabled) {
       throw new Error(
         `[image_gen.tools.image_generate] collides with legacy [image_gen.models]; remove [image_gen.models] or choose another name.`,
+      );
+    }
+    if (toolName !== "image_generate" && RESERVED_BUILTIN_TOOL_NAMES.has(toolName)) {
+      throw new Error(
+        `[image_gen.tools.${toolName}]: collides with built-in tool "${toolName}"; choose a distinct image tool name.`,
+      );
+    }
+    if (toolCfg.default_model !== undefined) {
+      if (!toolCfg.models || !(toolCfg.default_model in toolCfg.models)) {
+        throw new Error(
+          `[image_gen.tools.${toolName}]: default_model "${toolCfg.default_model}" must match a key in [image_gen.tools.${toolName}.models].`,
+        );
+      }
+    }
+    if (toolCfg.kind === "comfyui" && toolCfg.models && Object.keys(toolCfg.models).length > 1) {
+      throw new Error(
+        `[image_gen.tools.${toolName}]: kind="comfyui" uses a single workflow template and does not support multiple model aliases; declare separate [image_gen.tools.<name>] entries instead.`,
       );
     }
 
@@ -148,7 +184,7 @@ export function prepareImageGenRegistry(
     ...(legacyEnabled ? ["image_generate"] : []),
     ...tools.map((t) => t.toolName),
   ];
-  return { legacyEnabled, tools, toolNames };
+  return { legacyEnabled, tools, toolNames, allConfiguredToolNames };
 }
 
 /** Resolve the catalog entries (toolName, primary logicalModelId, skill) for an agent. */
@@ -167,11 +203,16 @@ export function resolveImageToolCatalog(
     });
   }
   for (const item of registry.tools) {
-    const modelRef = agentOverrides.resolveImageGenToolRef(agentName, item.toolName, item.config.model);
+    const tc = item.config;
+    const defaultModelRef =
+      tc.models && Object.keys(tc.models).length > 0
+        ? (tc.default_model ? tc.models[tc.default_model]! : Object.values(tc.models)[0]!)
+        : tc.model;
+    const modelRef = agentOverrides.resolveImageGenToolRef(agentName, item.toolName, defaultModelRef);
     entries.push({
       toolName: item.toolName,
       logicalModelId: modelRef,
-      skill: item.config.skill,
+      skill: tc.skill,
     });
   }
   return entries;

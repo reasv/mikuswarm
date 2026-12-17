@@ -204,11 +204,14 @@ export function createNovelAiImageTool(
       const chain = cfg.chains[alias]!;
       const tierLabel = chain[0]!.logicalId;
 
+      let releaseReservation: (() => void) | undefined;
       if (context.checkUserLimit) {
         const verdict = context.checkUserLimit(cfg.toolName, tierLabel);
         if (!verdict.allowed) return textError(verdict.message);
+        releaseReservation = verdict.release;
       }
 
+      try {
       if (context.checkBudget) {
         const available = chain.some((m) => !context.checkBudget!(m.logicalId));
         if (!available) {
@@ -259,6 +262,7 @@ export function createNovelAiImageTool(
             const url = endpointBase.endsWith("/ai/generate-image")
               ? endpointBase
               : `${endpointBase}/ai/generate-image`;
+            const paramsVersion = deriveNovelAiParamsVersion(member.config.id, cfg.paramsVersion);
             const body = buildNovelAiPayload({
               model: member.config.id,
               prompt,
@@ -271,7 +275,7 @@ export function createNovelAiImageTool(
               scale: params.scale ?? cfg.defaultScale ?? 5.0,
               sampler: cfg.defaultSampler ?? "k_euler_ancestral",
               noiseSchedule: cfg.defaultNoiseSchedule ?? "karras",
-              paramsVersion: cfg.paramsVersion ?? 4,
+              paramsVersion,
               ucPreset: cfg.ucPreset ?? 0,
               qualityToggle: cfg.qualityToggle ?? true,
               sourceImageBase64,
@@ -289,7 +293,7 @@ export function createNovelAiImageTool(
             if ("httpError" in res) {
               lastHttpError = { member: member.logicalId, result: res.httpError };
               const kind =
-                res.status === 400 || res.status === 401 || res.status === 402 || res.status === 422
+                res.status === 400 || res.status === 413 || res.status === 422
                   ? "content"
                   : "environmental";
               return {
@@ -378,8 +382,17 @@ export function createNovelAiImageTool(
           mimeType: saved.mimeType,
         },
       };
+      } finally {
+        releaseReservation?.();
+      }
     },
   };
+}
+
+export function deriveNovelAiParamsVersion(modelId: string, configured?: number): number {
+  if (/^nai-diffusion-4/i.test(modelId)) return 3;
+  if (/^nai-diffusion-5/i.test(modelId)) return 4;
+  return configured ?? 4;
 }
 
 export function buildNovelAiPayload(input: {
@@ -448,8 +461,7 @@ export function buildNovelAiPayload(input: {
         base_caption: input.negativePrompt,
         char_captions: negCharCaptions,
       },
-      use_coords: hasExplicitCoords,
-      use_order: true,
+      legacy_uc: false,
     },
   };
 
@@ -458,6 +470,7 @@ export function buildNovelAiPayload(input: {
     parameters.strength = input.strength ?? 0.6;
     parameters.noise = input.noise ?? 0.0;
     parameters.extra_noise_seed = input.seed;
+    parameters.add_original_image = true;
   }
 
   return {

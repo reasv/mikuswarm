@@ -22,6 +22,8 @@ import type { ImageGenUserLimitGate } from "../../budget/image-gen-user-limits.j
 export const DEFAULT_OUTPUT_SUBDIR = "generated-images";
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
+/** Hard RAM ceiling for downloading a reference/output image URL (prevents 1 GiB downloadSizeLimit OOMs). */
+export const MAX_IMAGE_FETCH_BYTES = 25 * 1024 * 1024;
 export const REFERENCE_IMAGE_MAX_BYTES = 6 * 1024 * 1024;
 
 export const ZERO_COST_RATES: CostRates = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -120,7 +122,30 @@ export function errMessage(error: unknown): string {
 
 export async function safeReadText(response: Response): Promise<string> {
   try {
-    const text = (await response.text()).trim();
+    const ctrl = new AbortController();
+    const reader = response.body?.getReader();
+    if (!reader) {
+      const text = (await response.text()).trim();
+      return text ? text.slice(0, 400) : "";
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const cap = 16_384;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      const take = Math.min(value.byteLength, cap - total);
+      if (take > 0) {
+        chunks.push(value.subarray(0, take));
+        total += take;
+      }
+      if (total >= cap) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    void ctrl;
+    const text = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8").trim();
     return text ? text.slice(0, 400) : "";
   } catch {
     return "";
@@ -180,13 +205,14 @@ export async function loadReferenceImages(
   dispatcher?: Dispatcher,
 ): Promise<LoadedReferenceImage[]> {
   void dispatcher;
+  const maxFetch = Math.min(context.downloadSizeLimit, MAX_IMAGE_FETCH_BYTES);
   const out: LoadedReferenceImage[] = [];
   for (const raw of refs) {
     const ref = raw.trim();
     if (!ref) continue;
     if (/^https?:\/\//i.test(ref)) {
       const fetched = await context.fetchClient.fetch(ref, {
-        maxBytes: context.downloadSizeLimit,
+        maxBytes: maxFetch,
       });
       let buffer: Buffer;
       try {
@@ -197,17 +223,23 @@ export async function loadReferenceImages(
       } finally {
         await fs.unlink(fetched.path).catch(() => {});
       }
-      const mime =
-        sniffImageMime(buffer) ??
-        imageMimeFromContentType(fetched.contentType) ??
-        imageMimeFromExtension(ref) ??
-        "image/png";
+      const mime = sniffImageMime(buffer);
+      if (!mime) {
+        throw new Error(`reference URL "${ref}" did not return a valid image (PNG/JPEG/WebP/GIF)`);
+      }
       const base = path.basename(ref.split("?")[0] ?? "ref") || `ref.${mimeToExtension(mime)}`;
       out.push(await boundReferenceImage(buffer, mime, base, context));
     } else {
       const abs = resolveWorkspacePath(context.workspaceRoot, ref);
+      const stat = await fs.stat(abs);
+      if (stat.size > maxFetch) {
+        throw new Error(`reference file "${ref}" exceeds ${Math.round(maxFetch / (1024 * 1024))} MiB limit`);
+      }
       const buffer = await fs.readFile(abs);
-      const mime = sniffImageMime(buffer) ?? imageMimeFromExtension(ref) ?? "image/png";
+      const mime = sniffImageMime(buffer);
+      if (!mime) {
+        throw new Error(`reference file "${ref}" is not a valid image (PNG/JPEG/WebP/GIF)`);
+      }
       out.push(await boundReferenceImage(buffer, mime, path.basename(abs), context));
     }
   }

@@ -42,6 +42,12 @@ export function collectZeroCostModelIds(config: AppConfig): Set<string> {
   // MODEL-FALLBACK §2.2) — that is what the agent-loop ledger row stamps and what
   // the budget selector matches, distinct from the upstream `model.id`.
   for (const [logicalId, model] of Object.entries(config.models ?? {})) {
+    // OpenRouter image models can report dynamic `usage.cost` even when `[models.*].cost`
+    // is omitted; treat omitted cost on `openrouter-images` as billable, not zero-cost.
+    if (model.api === "openrouter-images" && !model.cost) {
+      mark(logicalId, false);
+      continue;
+    }
     // An image model can price purely per-image (zero token rates), so the flat
     // `per_image` charge counts toward "is this model free?" (spec MODEL-FALLBACK §2.3).
     const zeroCost = tokenRatesZero(model.cost) && (model.cost?.per_image ?? 0) === 0;

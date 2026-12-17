@@ -531,9 +531,124 @@ describe("IMAGE-GEN-V2: Per-user imagen limits & live skill-load quota note", ()
 
       const reg = prepareImageGenRegistry(cfg, { configDir: tmpDir });
       assert.deepEqual(reg.toolNames, ["image_anima"]);
+      assert.deepEqual(reg.allConfiguredToolNames, ["image_novelai", "image_anima"]);
       assert.equal(reg.legacyEnabled, false);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects image tool names colliding with built-in tools", () => {
+    const cfg = {
+      models: {
+        default: { id: "m", provider: "openai", endpoint: "http://x", api_key: "k", input_modalities: ["text"], max_tokens: 1000, context_window: 4000 },
+        or: { id: "t/m", provider: "openrouter", api: "openrouter-images", endpoint: "http://x", api_key: "k", input_modalities: ["text"], max_tokens: 1, context_window: 1 },
+      },
+      image_gen: {
+        tools: {
+          send_message: { kind: "openrouter-images", model: "or" },
+        },
+      },
+    } as unknown as AppConfig;
+    assert.throws(() => prepareImageGenRegistry(cfg), /collides with built-in tool/);
+  });
+
+  it("correctly increments room-scoped rules & {room_id} partitions from timeline_key", () => {
+    const now = Date.UTC(2026, 11, 17, 12, 0, 0);
+    const { rules } = normalizeImageGenUserLimits([
+      {
+        room: ["!art:example.org"],
+        limits: [
+          { tool: "image_anima", max_images: 1, partition: "{room_id}", window: { type: "calendar", period: "day", tz: "UTC" } },
+        ],
+      },
+    ]);
+    const engine = new ImageGenUserLimitEngine({
+      rules,
+      sumUsageCost: () => 0,
+      sumUsageImages: () => 0,
+      now: () => now,
+    });
+    const catalog: ImageToolCatalogEntry[] = [{ toolName: "image_anima", logicalModelId: "anima_local" }];
+    const ctx = { userId: "@bob:example.org", roomId: "!art:example.org" };
+    const tl = "matrix:miku:room:!art:example.org";
+
+    assert.equal(engine.checkTool(ctx, tl, "image_anima", "anima_local", catalog).allowed, true);
+    engine.record({ toolName: "image_anima", logicalModelId: "anima_local", triggerSenderId: ctx.userId, timelineKey: tl, images: 1, costUsd: 0, ts: now });
+    assert.equal(engine.checkTool(ctx, tl, "image_anima", "anima_local", catalog).allowed, false);
+  });
+
+  it("enforces in-flight reservations against concurrent calls and evaluates rolling windows live", () => {
+    let now = Date.UTC(2026, 11, 17, 12, 0, 0);
+    const rows: Array<{ ts: number; images: number }> = [];
+    const { rules } = normalizeImageGenUserLimits([
+      {
+        user: "*",
+        limits: [{ tool: "image_anima", max_images: 1, window: { type: "rolling", duration: "1h" } }],
+      },
+    ]);
+    const engine = new ImageGenUserLimitEngine({
+      rules,
+      sumUsageCost: () => 0,
+      sumUsageImages: (f) => rows.filter((r) => r.ts >= f.since && (f.until === undefined || r.ts < f.until)).reduce((a, r) => a + r.images, 0),
+      minUsageTs: (f) => rows.find((r) => r.ts >= f.since && (f.until === undefined || r.ts < f.until))?.ts ?? null,
+      now: () => now,
+    });
+    const catalog: ImageToolCatalogEntry[] = [{ toolName: "image_anima", logicalModelId: "anima_local" }];
+    const ctx = { userId: "@bob:example.org" };
+
+    // First concurrent call reserves the only slot; second is blocked immediately.
+    const r1 = engine.reserveTool(ctx, "matrix:miku:room:!r:hs", "image_anima", "anima_local", catalog);
+    assert.equal(r1.allowed, true);
+    const r2 = engine.reserveTool(ctx, "matrix:miku:room:!r:hs", "image_anima", "anima_local", catalog);
+    assert.equal(r2.allowed, false);
+
+    // Complete r1 and release reservation; now 1 row in SQLite.
+    rows.push({ ts: now, images: 1 });
+    if (r1.allowed) r1.release();
+    assert.equal(engine.checkTool(ctx, "matrix:miku:room:!r:hs", "image_anima", "anima_local", catalog).allowed, false);
+
+    // Advance 61 minutes: rolling window expires immediately without 2x lockout!
+    now += 61 * 60_000;
+    assert.equal(engine.checkTool(ctx, "matrix:miku:room:!r:hs", "image_anima", "anima_local", catalog).allowed, true);
+  });
+
+  it("prevents ComfyUI template double-substitution and rejects non-image workspace refs", async () => {
+    const tpl = {
+      "1": { inputs: { text: "{{prompt}}" } },
+      "2": { inputs: { text: "{{negative_prompt}}" } },
+    };
+    const sub = substituteComfyWorkflow(tpl, {
+      prompt: "literal {{negative_prompt}} and {{seed}}",
+      negativePrompt: "SECRET_NEG",
+      width: 832,
+      height: 1216,
+      seed: 42,
+    });
+    assert.equal((sub["1"] as { inputs: { text: string } }).inputs.text, "literal {{negative_prompt}} and {{seed}}");
+
+    // Non-image workspace file must be rejected before encoding
+    const ws = await fs.mkdtemp(path.join(os.tmpdir(), "miku-nonimg-"));
+    try {
+      await fs.writeFile(path.join(ws, "SOUL.md"), "secret persona text");
+      const tool = createOpenRouterImageTool(
+        {
+          workspaceRoot: ws,
+          fetchClient: makeStubFetchClient(),
+          downloadSizeLimit: 1024 * 1024,
+          inlineImageMaxBytes: 1024 * 1024,
+          inferenceImageOptions: DEFAULT_INFERENCE_OPTS,
+        },
+        {
+          toolName: "image_edit",
+          chains: { default: makeChain({ endpoint: "http://127.0.0.1:1" }) },
+          defaultAlias: "default",
+        },
+      );
+      const res = await tool.execute("tc-badref", { prompt: "edit", images: ["SOUL.md"] });
+      assert.ok(String((res.details as { error?: string }).error).includes("not a valid image"));
+    } finally {
+      await fs.rm(ws, { recursive: true, force: true });
     }
   });
 });

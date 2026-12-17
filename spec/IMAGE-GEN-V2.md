@@ -95,7 +95,7 @@ aspect_ratios = { "1:1" = [1024, 1024], "2:3" = [832, 1216], "3:2" = [1216, 832]
 - Tool names must match `/^[a-z][a-z0-9_]*$/` and cannot collide with built-in non-image tool names (nor `"image_generate"` when legacy `[image_gen.models]` is also present).
 - Every referenced `[models.*]` block must exist and resolve to a valid chain.
 - **Credential soft-disable:** For auth-requiring backends (`openrouter-images`, `novelai`, `gemini`), if every member in the primary model chain has an empty `api_key` (e.g. an unset `${NOVELAI_API_KEY}`), startup logs a single `image_gen_tool_disabled_no_api_key` warning and skips registering that tool rather than failing boot. `comfyui` requires no API key and always registers when `enabled = true` and `workflow_file` loads cleanly.
-- **Per-agent overrides:** `[agents.<name>.models.image_gen]` keeps optional `pro`/`flash` and adds optional `tools: Record<string, string>` (mapping tool name → `[models.*]` override) and `disabled_image_tools?: string[]` (optional per-agent opt-out).
+- **Per-agent overrides:** `[agents.<name>.models.image_gen]` keeps optional `pro`/`flash` and adds optional `tools: Record<string, string>` (mapping tool name → `[models.*]` override).
 - **Known tools & side effects:** Every registered `[image_gen.tools.*]` name is added to `knownTools` for `[[limits]]` validation and classified as `"repeatable"` in `src/tools/side-effects.ts` (never `resumeWorkExempt`).
 
 ---
@@ -159,7 +159,7 @@ All four backends share `src/tools/image-gen/shared.ts` for: reference-image loa
   5. Fetch bytes via `GET <endpoint>/view?filename=...&subfolder=...&type=...`, sniff MIME, save to workspace, return inline preview.
   6. Note: ComfyUI does **not** use the cloud LLM rate-limit scheduler by default (local GPU has its own queue); concurrency is serialized cleanly by ComfyUI's own queue.
 
-### 3.4 `gemini` (`src/tools/image-gen/gemini.ts`)
+### 3.4 `gemini` (`src/tools/image-gen.ts`)
 
 - Preserves the existing Gemini `:generateContent` implementation verbatim (both for `[image_gen.tools.<name>]` with `kind = "gemini"` and legacy `[image_gen.models]`).
 

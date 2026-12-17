@@ -13,7 +13,7 @@ import {
   type RefusalRule,
   type RefusalRuleEntry,
 } from "../checks/types.js";
-import { decisionsFor, isDecisionModel } from "../decisions/config.js";
+import { decisionsFor, isDecisionModel, isImageOnlyModel } from "../decisions/config.js";
 import { RESERVED_ROUTING_TASKS } from "../decisions/points/routing.js";
 
 /** The rules in authored order (precedence: first match wins). */
@@ -135,6 +135,9 @@ export function validateRefusalRules(config: AppConfig, catalogue: CheckCatalogu
       if (!model) throw new Error(`${where}.models: "${key}" does not name a [models.*] block`);
       if (isDecisionModel(model)) {
         throw new Error(`${where}.models: "${key}" is a system-one decision model; a rule needs chat models`);
+      }
+      if (isImageOnlyModel(model)) {
+        throw new Error(`${where}.models: "${key}" is an image-only model; a rule needs chat models`);
       }
     }
     for (const field of ["sites", "reasons", "exclude_reasons", "from_models", "agents"] as const) {

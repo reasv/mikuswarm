@@ -2404,7 +2404,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
     buildToolDefs: resolveToolDefs,
     // Cache-safe live per-user image quota note appended when an image skill is
     // loaded mid-session (spec IMAGE-GEN-V2 §5).
-    formatSkillPostLoadNote: ({ sessionId, timelineKey, userLimitCtx, skillName, addedToolNames, alreadyLoaded }) => {
+    formatSkillPostLoadNote: ({ sessionId, timelineKey, userLimitCtx, skillName, addedToolNames, alreadyLoaded, catalogToolNames }) => {
       if (!imageGenUserLimitEngine?.hasRules() || imageGenRegistry.toolNames.length === 0) return undefined;
       const touchesImageTool =
         skillName.startsWith("image-") ||
@@ -2412,9 +2412,13 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
         alreadyLoaded.some((n) => imageGenToolNameSet.has(n));
       if (!touchesImageTool) return undefined;
       const ctx = userLimitCtx ?? sessionImageLimitCtx.get(sessionId);
+      if (!ctx) return undefined;
       const entry = resolveWorkspaceForTimeline(timelineKey);
       const agentName = entry && entry.agentName !== "__legacy__" ? entry.agentName : null;
-      const catalog = resolveImageToolCatalog(imageGenRegistry, config, agentModelOverrides, agentName);
+      const catalogSet = new Set(catalogToolNames);
+      const catalog = resolveImageToolCatalog(imageGenRegistry, config, agentModelOverrides, agentName).filter((c) =>
+        catalogSet.has(c.toolName),
+      );
       return imageGenUserLimitEngine.formatAvailabilityForUser(ctx, timelineKey, catalog);
     },
     // Per-session workspace root resolver (spec MULTI-AGENT-SUPPORT §4.1/§4.3).
@@ -2682,7 +2686,8 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
         isAgentsMode,
         agentAccountPrefixes: agentAccountPrefixesMap,
         knownAccountPrefixes,
-        knownImageTools: imageGenToolNameSet,
+        knownImageTools: new Set(imageGenRegistry.allConfiguredToolNames),
+        knownModelIds,
       });
       for (const warning of normalizedImgUser.warnings) {
         logger.warn("image_gen_user_limit_config_warning", { warning });
@@ -2691,6 +2696,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
         rules: normalizedImgUser.rules,
         sumUsageCost: (filter) => storage.sumUsageCost(filter),
         sumUsageImages: (filter) => storage.sumUsageImages(filter),
+        minUsageTs: (filter) => storage.minUsageTs(filter),
         formatResetsAt: (ms) => formatResetsAt(ms),
       });
       logger.info("image_gen_user_limits_active", { rules: normalizedImgUser.rules.length });
@@ -2716,6 +2722,15 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
       //      most once per logical event — a double-fire is counted twice by every
       //      covering rule.
       engine.record(event);
+      // Stamp canonical parent space before both per-user image metering and durable
+      // ledger insertion (covers deployments where [[image_gen_user_limits]] uses
+      // space/server scoping even when [[user_limits]] is inactive).
+      if (event.spaceId === undefined && event.agentSessionId) {
+        const sidSpace =
+          userLimitResolutions.get(event.agentSessionId)?.ctx.spaceIds?.[0] ??
+          sessionImageLimitCtx.get(event.agentSessionId)?.spaceIds?.[0];
+        if (sidSpace) event = { ...event, spaceId: sidSpace };
+      }
       if (imageGenUserLimitEngine && event.class === "tool" && event.toolName && imageGenToolNameSet.has(event.toolName)) {
         imageGenUserLimitEngine.record(event);
       }
@@ -7465,44 +7480,61 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
         : []),
       ...(() => {
         if (!config.image_gen || imageGenRegistry.toolNames.length === 0) return [];
-        const triggerUserId = inbound.trigger?.triggeredBy?.id ?? inbound.event.sender?.id;
-        const imgUserCtx: UserLimitContext | undefined =
-          userLimitResolutions.get(sessionId)?.ctx ??
-          (triggerUserId
-            ? {
-                userId: triggerUserId,
-                roomId: roomIdFromTimelineKey(inbound.timelineKey),
-              }
-            : undefined);
-        if (imgUserCtx) {
+        const isHumanSession =
+          !sessionId.startsWith("inspector-") &&
+          !inbound.event.sender?.isSelf &&
+          !isBotTriggeredSender(inbound) &&
+          inbound.trigger?.type !== "timer";
+        const triggerUserId = isHumanSession
+          ? inbound.trigger?.triggeredBy?.id ?? inbound.event.sender?.id
+          : undefined;
+        const existingCtx = sessionImageLimitCtx.get(sessionId);
+        const ulCtx = userLimitResolutions.get(sessionId)?.ctx;
+        const imgUserCtx: UserLimitContext | undefined = !isHumanSession
+          ? undefined
+          : ulCtx ??
+            existingCtx ??
+            (triggerUserId
+              ? {
+                  userId: triggerUserId,
+                  roomId: roomIdFromTimelineKey(inbound.timelineKey),
+                }
+              : undefined);
+        if (imgUserCtx && !existingCtx) {
           sessionImageLimitCtx.set(sessionId, imgUserCtx);
+          sessions.onSettle(sessionId, () => sessionImageLimitCtx.delete(sessionId));
           if (sessionImageLimitCtx.size > 512) {
             const oldest = sessionImageLimitCtx.keys().next().value;
             if (oldest !== undefined) sessionImageLimitCtx.delete(oldest);
           }
         }
+        const sessionAllowedTools = factory.resolveSessionType(sessionType)?.tools;
         const imgCatalog = resolveImageToolCatalog(
           imageGenRegistry,
           config,
           agentModelOverrides,
           sessionAgentName,
+        ).filter(
+          (entry) =>
+            !disabledTools.has(entry.toolName) &&
+            (!sessionAllowedTools || sessionAllowedTools.includes(entry.toolName)),
         );
         const checkUserLimit = imageGenUserLimitEngine
           ? (toolName: string, logicalModelId: string) => {
-              const res = imageGenUserLimitEngine!.checkTool(
+              const res = imageGenUserLimitEngine!.reserveTool(
                 imgUserCtx,
                 inbound.timelineKey,
                 toolName,
                 logicalModelId,
                 imgCatalog,
               );
-              if (res.allowed) return { allowed: true as const };
+              if (res.allowed) return { allowed: true as const, release: res.release };
               return {
                 allowed: false as const,
                 message: imageGenUserLimitEngine!.formatBlockedMessage(
                   imgUserCtx,
                   inbound.timelineKey,
-                  res,
+                  res.result,
                 ),
               };
             }
@@ -7797,16 +7829,26 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
     sessionId: string,
     sessionType: string,
   ): Promise<UserLimitGate> {
-    if (!userLimitEngine?.enabled) return { active: false, denied: false };
     const userId = inbound.trigger?.triggeredBy?.id ?? inbound.event.sender?.id;
-    if (!userId) return { active: false, denied: false };
-    // Parent-space resolution (§11) — only when a rule references space (the call is a
-    // per-room native lookup; skip it entirely for space-less deployments). Best-first
-    // ancestor ids; any failure degrades to none (the room matches no space rule).
-    let spaceIds: string[] | undefined;
-    if (userLimitEngine.usesSpace) {
-      spaceIds = await serverIdsFor(inbound.timelineKey);
+    const isHumanTrigger =
+      Boolean(userId) &&
+      !inbound.event.sender?.isSelf &&
+      !isBotTriggeredSender(inbound) &&
+      inbound.trigger?.type !== "timer";
+    const needSpace = Boolean(
+      isHumanTrigger && (userLimitEngine?.usesSpace || imageGenUserLimitEngine?.usesSpace),
+    );
+    const spaceIds = needSpace ? await serverIdsFor(inbound.timelineKey) : undefined;
+    if (isHumanTrigger && userId && imageGenUserLimitEngine?.hasRules()) {
+      sessionImageLimitCtx.set(sessionId, {
+        userId,
+        roomId: roomIdFromTimelineKey(inbound.timelineKey),
+        spaceIds,
+      });
+      sessions.onSettle(sessionId, () => sessionImageLimitCtx.delete(sessionId));
     }
+    if (!userLimitEngine?.enabled) return { active: false, denied: false };
+    if (!userId) return { active: false, denied: false };
     const ctx: UserLimitContext = {
       userId,
       roomId: roomIdFromTimelineKey(inbound.timelineKey),
@@ -11760,12 +11802,27 @@ export function validateAgentConfig(config: AppConfig): void {
             );
           }
           if (overrides.image_gen.pro !== undefined) {
+            if (!config.image_gen.models) {
+              throw new Error(
+                `[agents.${agentName}].models.image_gen.pro requires global [image_gen.models]`,
+              );
+            }
             requireChain(overrides.image_gen.pro, `[agents.${agentName}].models.image_gen.pro`);
           }
           if (overrides.image_gen.flash !== undefined) {
+            if (!config.image_gen.models) {
+              throw new Error(
+                `[agents.${agentName}].models.image_gen.flash requires global [image_gen.models]`,
+              );
+            }
             requireChain(overrides.image_gen.flash, `[agents.${agentName}].models.image_gen.flash`);
           }
           for (const [toolKey, modelRef] of Object.entries(overrides.image_gen.tools ?? {})) {
+            if (!config.image_gen.tools || !(toolKey in config.image_gen.tools)) {
+              throw new Error(
+                `[agents.${agentName}].models.image_gen.tools.${toolKey}: unknown image tool "${toolKey}" (not declared in [image_gen.tools])`,
+              );
+            }
             requireChain(modelRef, `[agents.${agentName}].models.image_gen.tools.${toolKey}`);
           }
         }

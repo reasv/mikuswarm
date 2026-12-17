@@ -46,6 +46,11 @@ export function extractFirstImageFromZip(
       `ZIP entry "${chosen.name}" exceeds safety limit (${chosen.uncompressedSize} > ${maxBytes} bytes)`,
     );
   }
+  if (chosen.method === 0 && chosen.compressedSize > maxBytes) {
+    throw new Error(
+      `ZIP stored entry "${chosen.name}" exceeds safety limit (${chosen.compressedSize} > ${maxBytes} bytes)`,
+    );
+  }
 
   const dataOffset = resolveLocalDataOffset(zipBuffer, chosen.localHeaderOffset);
   const compressedEnd = dataOffset + chosen.compressedSize;
@@ -66,6 +71,9 @@ export function extractFirstImageFromZip(
   if (out.byteLength === 0) {
     throw new Error(`ZIP entry "${chosen.name}" extracted to 0 bytes`);
   }
+  if (out.byteLength > maxBytes) {
+    throw new Error(`ZIP entry "${chosen.name}" decompressed size exceeds safety limit (${out.byteLength} > ${maxBytes} bytes)`);
+  }
   return { filename: chosen.name, buffer: out };
 }
 
@@ -81,7 +89,10 @@ function findEocd(buf: Buffer): number {
   const minOffset = Math.max(0, buf.byteLength - 22 - 65535);
   for (let i = buf.byteLength - 22; i >= minOffset; i--) {
     if (buf.readUInt32LE(i) === EOCD_SIG) {
-      return i;
+      const commentLen = buf.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === buf.byteLength) {
+        return i;
+      }
     }
   }
   return -1;

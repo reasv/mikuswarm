@@ -12,6 +12,7 @@ import {
 import { computeUsageCost } from "../../agent/usage.js";
 import {
   DEFAULT_TIMEOUT_MS,
+  MAX_IMAGE_FETCH_BYTES,
   STANDARD_ASPECT_RATIOS,
   abortError,
   composeAbortSignal,
@@ -167,11 +168,14 @@ export function createOpenRouterImageTool(
       const chain = cfg.chains[alias]!;
       const tierLabel = chain[0]!.logicalId;
 
+      let releaseReservation: (() => void) | undefined;
       if (context.checkUserLimit) {
         const verdict = context.checkUserLimit(cfg.toolName, tierLabel);
         if (!verdict.allowed) return textError(verdict.message);
+        releaseReservation = verdict.release;
       }
 
+      try {
       if (context.checkBudget) {
         const available = chain.some((m) => !context.checkBudget!(m.logicalId));
         if (!available) {
@@ -265,11 +269,14 @@ export function createOpenRouterImageTool(
               mode === "chat"
                 ? await extractFromChatResponse(res.json as OpenRouterChatResponse, context)
                 : await extractFromImagesResponse(res.json as OpenRouterImagesResponse, context);
-            if (!parsed) {
+            if (!parsed || "noImage" in parsed) {
+              const note = parsed && "caption" in parsed && parsed.caption
+                ? ` Model said: ${parsed.caption.slice(0, 300)}`
+                : "";
               return {
                 ok: false,
                 kind: "content",
-                error: new Error("OpenRouter returned no image payload"),
+                error: new Error(`OpenRouter returned no image payload.${note}`),
               };
             }
             return { ok: true, value: parsed };
@@ -361,6 +368,9 @@ export function createOpenRouterImageTool(
           referenceImages: refs.length,
         },
       };
+      } finally {
+        releaseReservation?.();
+      }
     },
   };
 }
@@ -509,7 +519,7 @@ async function extractFromChatResponse(
       if (part.text && !caption) caption = part.text.trim() || undefined;
     }
   }
-  if (!url) return undefined;
+  if (!url) return caption ? { noImage: true as const, caption } : undefined;
 
   const { buffer, mimeType } = await downloadUrlOrDataUri(url, context);
   if (buffer.byteLength === 0) return undefined;
@@ -546,7 +556,7 @@ async function downloadUrlOrDataUri(
     return parseDataUriOrBase64(url, "image/png");
   }
   const fetched = await context.fetchClient.fetch(url, {
-    maxBytes: context.downloadSizeLimit,
+    maxBytes: Math.min(context.downloadSizeLimit, MAX_IMAGE_FETCH_BYTES),
   });
   try {
     if (fetched.statusCode < 200 || fetched.statusCode >= 300) {

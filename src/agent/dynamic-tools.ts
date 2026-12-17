@@ -386,23 +386,32 @@ export function wrapEditorWithSkillActivation(
       if (!skillRequirementsMet(requirements, registry.catalogNames())) return result;
       const patterns = frontmatterToolPatterns(parsed.frontmatter);
       if (!patterns) return result;
-      const { added } = registry.load(registry.matchCatalog(patterns));
-      if (added.length === 0) return result;
+      const { added, alreadyLoaded } = registry.load(registry.matchCatalog(patterns));
+      if (added.length === 0 && alreadyLoaded.length === 0) return result;
       const names = added.map((addedTool) => addedTool.name);
-      options.logger?.info("tools_loaded", {
-        sessionId: options.sessionId,
-        source: "editor_view",
-        path: args.path,
-        names,
-        tokenEstimate: renderToolBlock(added).tokenEstimate,
-      });
+      if (names.length > 0) {
+        options.logger?.info("tools_loaded", {
+          sessionId: options.sessionId,
+          source: "editor_view",
+          path: args.path,
+          names,
+          tokenEstimate: renderToolBlock(added).tokenEstimate,
+        });
+      }
       const postNote = options.formatPostLoadNote?.({
         skillName:
           typeof parsed.frontmatter.name === "string" ? parsed.frontmatter.name : args.path,
         addedToolNames: names,
-        alreadyLoaded: [],
+        alreadyLoaded,
         catalogToolNames: registry.catalogNames(),
       });
+      if (names.length === 0) {
+        if (!postNote) return result;
+        return {
+          ...result,
+          content: [...result.content, { type: "text", text: postNote }],
+        };
+      }
       const noteText = postNote
         ? `[This file declares tools; they are now loaded and directly callable: ${names.join(", ")}]\n\n${postNote}`
         : `[This file declares tools; they are now loaded and directly callable: ${names.join(", ")}]`;

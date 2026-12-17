@@ -16,6 +16,12 @@ import { judgedPerBuildMax, resolveRetrievalConfig } from "../retrieval/config.j
 type ModelConfig = AppConfig["models"]["default"];
 
 export const DECISION_API = "system-one";
+const IMAGE_ONLY_APIS = new Set(["openrouter-images", "novelai-image", "comfyui"]);
+
+/** True when a `[models.*]` block uses an image-generation-only wire API (spec IMAGE-GEN-V2 §2.1). */
+export function isImageOnlyModel(model: { api?: string } | undefined): boolean {
+  return model?.api !== undefined && IMAGE_ONLY_APIS.has(model.api);
+}
 export const DEFAULT_TIMEOUT_MS = 3000;
 export const DEFAULT_MIN_CONFIDENCE = 0.6;
 export const DEFAULT_STATE_MAX_TOKENS = 8000;
@@ -450,14 +456,17 @@ export interface DecisionValidationOptions {
 export function validateDecisionsConfig(config: AppConfig, opts: DecisionValidationOptions = {}): void {
   const models = config.models;
   const decisionKeys = new Set(Object.keys(models).filter((key) => isDecisionModel(models[key])));
+  const imageOnlyKeys = new Set(Object.keys(models).filter((key) => isImageOnlyModel(models[key])));
 
   for (const [key, model] of Object.entries(models)) {
     const decision = isDecisionModel(model);
+    const imageOnly = isImageOnlyModel(model);
     if (model.decision && !decision) {
       throw new Error(`models.${key}: a [models.${key}.decision] block requires api = "system-one"`);
     }
     for (const member of model.fallback ?? []) {
       const memberIsDecision = decisionKeys.has(member);
+      const memberIsImageOnly = imageOnlyKeys.has(member);
       if (decision && models[member] && !memberIsDecision) {
         throw new Error(
           `models.${key}: fallback member "${member}" is a chat model; a system-one chain may only contain system-one models`,
@@ -468,12 +477,27 @@ export function validateDecisionsConfig(config: AppConfig, opts: DecisionValidat
           `models.${key}: fallback member "${member}" is a system-one decision model; it cannot serve a chat model`,
         );
       }
+      if (!imageOnly && memberIsImageOnly) {
+        throw new Error(
+          `models.${key}: fallback member "${member}" uses image-only api "${models[member]!.api}"; it cannot serve a chat model`,
+        );
+      }
+      if (imageOnly && models[member] && !memberIsImageOnly) {
+        throw new Error(
+          `models.${key}: fallback member "${member}" is not an image-only model; an image-only chain cannot mix chat models`,
+        );
+      }
     }
   }
 
   for (const ref of collectChatModelRefs(config, decisionKeys)) {
     throw new Error(
       `${ref.path} = "${ref.key}" names a system-one decision model; decision models can only be used from [decisions]`,
+    );
+  }
+  for (const ref of collectChatModelRefs(config, imageOnlyKeys)) {
+    throw new Error(
+      `${ref.path} = "${ref.key}" uses an image-only wire api; image-only models can only be used from [image_gen]`,
     );
   }
   validateFilterModels(config, decisionKeys);

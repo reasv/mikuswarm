@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "@earendil-works/pi-ai";
-import { buildProxyDispatcher } from "../../enrichment/fetch-client.js";
-import { guardedFetch } from "../ssrf.js";
 import {
   runFetchWithFallback,
   type FetchChainMember,
@@ -37,6 +35,8 @@ const DEFAULT_ASPECT_RATIOS: Record<string, [number, number]> = {
   "9:16": [768, 1344],
   "16:9": [1344, 768],
 };
+
+const PLACEHOLDER_RE = /\{\{(prompt|negative_prompt|width|height|seed|image_\d+)\}\}/g;
 
 export interface ComfyUiImageToolConfig {
   toolName: string;
@@ -95,11 +95,12 @@ export function workflowAcceptsImages(template: Record<string, unknown>): boolea
 }
 
 /**
- * Deep-clone a ComfyUI API workflow JSON object and replace template tokens:
+ * Deep-clone a ComfyUI API workflow JSON object and replace template tokens in
+ * a SINGLE pass (so a user prompt containing `{{negative_prompt}}` or `{{seed}}`
+ * is never double-substituted):
  *   - Exact-token numeric fields (`"{{width}}"`, `"{{height}}"`, `"{{seed}}"`)
  *     become JSON numbers.
- *   - String fields containing `{{prompt}}`, `{{negative_prompt}}`,
- *     `{{image_0}}`, etc. are interpolated as strings.
+ *   - String fields containing placeholders interpolate in one regex sweep.
  */
 export function substituteComfyWorkflow(
   template: Record<string, unknown>,
@@ -131,11 +132,9 @@ export function substituteComfyWorkflow(
   const walk = (node: unknown): unknown => {
     if (typeof node === "string") {
       if (node in numericTokens) return numericTokens[node];
-      let out = node;
-      for (const [token, val] of Object.entries(stringTokens)) {
-        if (out.includes(token)) out = out.split(token).join(val);
-      }
-      return out;
+      return node.replace(PLACEHOLDER_RE, (match) =>
+        Object.prototype.hasOwnProperty.call(stringTokens, match) ? stringTokens[match]! : match,
+      );
     }
     if (Array.isArray(node)) return node.map(walk);
     if (node && typeof node === "object") {
@@ -168,7 +167,6 @@ export function createComfyUiImageTool(
   const defaultHeight = cfg.defaultHeight ?? 1216;
   const supportsImages = workflowAcceptsImages(cfg.workflowTemplate);
   const maxInputImages = Math.max(1, Math.min(6, cfg.maxInputImages ?? 4));
-  const dispatcher = buildProxyDispatcher(context.httpProxyUrl);
 
   const parameters = Type.Object(
     {
@@ -230,161 +228,162 @@ export function createComfyUiImageTool(
       const chain = cfg.chains[cfg.defaultAlias]!;
       const tierLabel = chain[0]!.logicalId;
 
+      let releaseReservation: (() => void) | undefined;
       if (context.checkUserLimit) {
         const verdict = context.checkUserLimit(cfg.toolName, tierLabel);
         if (!verdict.allowed) return textError(verdict.message);
+        releaseReservation = verdict.release;
       }
-
-      if (context.checkBudget) {
-        const available = chain.some((m) => !context.checkBudget!(m.logicalId));
-        if (!available) {
-          const msg = context.checkBudget(chain[0]!.logicalId);
-          if (msg) return textError(msg);
-        }
-      }
-
-      let refs: LoadedReferenceImage[] = [];
-      if (supportsImages && params.images && params.images.length > 0) {
-        try {
-          refs = await loadReferenceImages(params.images, context, dispatcher);
-        } catch (error) {
-          return textError(`Failed to load reference image: ${errMessage(error)}`);
-        }
-      }
-
-      const [width, height] = params.aspect_ratio && aspectRatios[params.aspect_ratio]
-        ? aspectRatios[params.aspect_ratio]!
-        : [defaultWidth, defaultHeight];
-      const seed = params.seed ?? Math.floor(Math.random() * 2147483647);
-      const negativePrompt = mergeNegative(
-        cfg.defaultNegativePrompt,
-        params.negative_prompt,
-        params.replace_negative === true,
-      );
-
-      const overall = composeAbortSignal(timeoutMs, agentSignal);
-      let billed: FetchChainMember | undefined;
-      let lastHttpError: { member: string; result: ToolTextResult } | undefined;
-      let rawBuffer: Buffer;
 
       try {
-        rawBuffer = await runFetchWithFallback<Buffer>(
-          chain,
-          {
-            consumer: `${cfg.toolName}:comfyui`,
-            priority: "interactive",
-            // Local ComfyUI manages its own GPU queue; do not contend for the cloud LLM scheduler.
-            scheduler: undefined,
-            isModelAvailable: context.isModelAvailable,
-            probeBackoffMaxMs: (c) => c.llm_probe_backoff_max_ms,
-            signal: overall.signal,
-            ...(context.logger ? { logger: context.logger } : {}),
-            ...(context.agentSessionId ? { sessionId: context.agentSessionId } : {}),
-          },
-          async (member) => {
-            billed = member;
-            const baseUrl = member.config.endpoint.replace(/\/+$/, "");
-            const apiKey = member.config.api_key;
-            const res = await runComfyJob({
-              baseUrl,
-              apiKey,
-              template: cfg.workflowTemplate,
-              prompt,
-              negativePrompt,
-              width,
-              height,
-              seed,
-              refs,
-              pollIntervalMs,
-              timeoutMs,
-              dispatcher,
-              signal: overall.signal,
-              agentSignal,
-            });
-            if ("httpError" in res) {
-              lastHttpError = { member: member.logicalId, result: res.httpError };
-              const kind = res.status === 400 || res.status === 422 ? "content" : "environmental";
-              return {
-                ok: false,
-                kind,
-                status: res.status,
-                error: new Error(`ComfyUI HTTP ${res.status}`),
-              };
-            }
-            return { ok: true, value: res.bytes };
-          },
+        if (context.checkBudget) {
+          const available = chain.some((m) => !context.checkBudget!(m.logicalId));
+          if (!available) {
+            const msg = context.checkBudget(chain[0]!.logicalId);
+            if (msg) return textError(msg);
+          }
+        }
+
+        let refs: LoadedReferenceImage[] = [];
+        if (supportsImages && params.images && params.images.length > 0) {
+          try {
+            refs = await loadReferenceImages(params.images, context);
+          } catch (error) {
+            return textError(`Failed to load reference image: ${errMessage(error)}`);
+          }
+        }
+
+        const [width, height] = params.aspect_ratio && aspectRatios[params.aspect_ratio]
+          ? aspectRatios[params.aspect_ratio]!
+          : [defaultWidth, defaultHeight];
+        const seed = params.seed ?? Math.floor(Math.random() * 2147483647);
+        const negativePrompt = mergeNegative(
+          cfg.defaultNegativePrompt,
+          params.negative_prompt,
+          params.replace_negative === true,
         );
-      } catch (error) {
-        if (lastHttpError) {
-          return textError(
-            `${cfg.toolName} failed (model ${tierLabel}, member ${lastHttpError.member}): ${lastHttpError.result.details.error}`,
-          );
-        }
-        return textError(`${cfg.toolName} request failed (model ${tierLabel}): ${errMessage(error)}`);
-      } finally {
-        overall.cleanup();
-      }
 
-      let saved: { relPath: string; mimeType: string; ext: string };
-      try {
-        saved = await saveGeneratedImage({
-          workspaceRoot: context.workspaceRoot,
-          outputSubdir,
-          filenameHint: params.filename,
-          rawBuffer,
-          declaredMimeType: "image/png",
-        });
-      } catch (error) {
-        return textError(`Generated the image but failed to save it: ${errMessage(error)}`);
-      }
+        let billed: FetchChainMember | undefined;
+        let lastHttpError: { member: string; result: ToolTextResult } | undefined;
+        let rawBuffer: Buffer;
 
-      if (context.recordToolUsage && billed) {
-        const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, images: 1 };
-        const cost = computeUsageCost(costRatesOf(billed.config), usage).total;
         try {
-          context.recordToolUsage({
-            agentSessionId: context.agentSessionId ?? null,
-            toolName: cfg.toolName,
-            toolCallId: toolCallId ?? null,
-            modelId: billed.config.id,
-            logicalModelId: billed.logicalId,
-            provider: billed.config.provider ?? "comfyui",
-            usage,
-            cost,
-            ref: saved.relPath,
-          });
-        } catch {
-          /* non-fatal */
+          rawBuffer = await runFetchWithFallback<Buffer>(
+            chain,
+            {
+              consumer: `${cfg.toolName}:comfyui`,
+              priority: "interactive",
+              // Local ComfyUI manages its own GPU queue; do not contend for the cloud LLM scheduler.
+              scheduler: undefined,
+              isModelAvailable: context.isModelAvailable,
+              probeBackoffMaxMs: (c) => c.llm_probe_backoff_max_ms,
+              signal: agentSignal,
+              ...(context.logger ? { logger: context.logger } : {}),
+              ...(context.agentSessionId ? { sessionId: context.agentSessionId } : {}),
+            },
+            async (member) => {
+              billed = member;
+              const baseUrl = member.config.endpoint.replace(/\/+$/, "");
+              const apiKey = member.config.api_key;
+              const res = await runComfyJob({
+                baseUrl,
+                apiKey,
+                template: cfg.workflowTemplate,
+                prompt,
+                negativePrompt,
+                width,
+                height,
+                seed,
+                refs,
+                pollIntervalMs,
+                timeoutMs,
+                agentSignal,
+              });
+              if ("httpError" in res) {
+                lastHttpError = { member: member.logicalId, result: res.httpError };
+                const kind = res.status === 400 || res.status === 422 ? "content" : "environmental";
+                return {
+                  ok: false,
+                  kind,
+                  status: res.status,
+                  error: new Error(`ComfyUI HTTP ${res.status}`),
+                };
+              }
+              return { ok: true, value: res.bytes };
+            },
+          );
+        } catch (error) {
+          if (lastHttpError) {
+            return textError(
+              `${cfg.toolName} failed (model ${tierLabel}, member ${lastHttpError.member}): ${lastHttpError.result.details.error}`,
+            );
+          }
+          return textError(`${cfg.toolName} request failed (model ${tierLabel}): ${errMessage(error)}`);
         }
+
+        let saved: { relPath: string; mimeType: string; ext: string };
+        try {
+          saved = await saveGeneratedImage({
+            workspaceRoot: context.workspaceRoot,
+            outputSubdir,
+            filenameHint: params.filename,
+            rawBuffer,
+            declaredMimeType: "image/png",
+          });
+        } catch (error) {
+          return textError(`Generated the image but failed to save it: ${errMessage(error)}`);
+        }
+
+        if (context.recordToolUsage && billed) {
+          const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, images: 1 };
+          const cost = computeUsageCost(costRatesOf(billed.config), usage).total;
+          try {
+            context.recordToolUsage({
+              agentSessionId: context.agentSessionId ?? null,
+              toolName: cfg.toolName,
+              toolCallId: toolCallId ?? null,
+              modelId: billed.config.id,
+              logicalModelId: billed.logicalId,
+              provider: billed.config.provider ?? "comfyui",
+              usage,
+              cost,
+              ref: saved.relPath,
+            });
+          } catch {
+            /* non-fatal */
+          }
+        }
+
+        const { inline, inlineError } = await conditionInlinePreview(rawBuffer, context);
+        const lines = [
+          `## Local image generation (${cfg.toolName})`,
+          "",
+          `Saved to \`${saved.relPath}\` using \`${billed?.config.id ?? tierLabel}\`.`,
+          `- resolution: ${width}x${height} | seed: ${seed}`,
+          ...(inlineError ? [`- (inline preview unavailable: ${inlineError})`] : []),
+          "",
+          `To post this image to the chat, call \`send_message\` with \`media: "${saved.relPath}"\`.`,
+        ];
+
+        return {
+          content: [
+            { type: "text" as const, text: lines.join("\n") },
+            ...(inline
+              ? [{ type: "image" as const, data: inline.buffer.toString("base64"), mimeType: inline.mimeType }]
+              : []),
+          ],
+          details: {
+            path: saved.relPath,
+            model: billed?.config.id ?? tierLabel,
+            width,
+            height,
+            seed,
+            mimeType: saved.mimeType,
+          },
+        };
+      } finally {
+        releaseReservation?.();
       }
-
-      const { inline, inlineError } = await conditionInlinePreview(rawBuffer, context);
-      const lines = [
-        `## Local image generation (${cfg.toolName})`,
-        "",
-        `Saved to \`${saved.relPath}\` using \`${billed?.config.id ?? tierLabel}\`.`,
-        `- resolution: ${width}x${height} | seed: ${seed}`,
-        ...(inlineError ? [`- (inline preview unavailable: ${inlineError})`] : []),
-        "",
-        `To post this image to the chat, call \`send_message\` with \`media: "${saved.relPath}"\`.`,
-      ];
-
-      return {
-        content: [
-          { type: "text" as const, text: lines.join("\n") },
-          ...(inline
-            ? [{ type: "image" as const, data: inline.buffer.toString("base64"), mimeType: inline.mimeType }]
-            : []),
-        ],
-        details: {
-          path: saved.relPath,
-          model: billed?.config.id ?? tierLabel,
-          width,
-          height,
-          seed,
-          mimeType: saved.mimeType,
-        },
-      };
     },
   };
 }
@@ -397,6 +396,12 @@ function mergeNegative(base: string | undefined, extra: string | undefined, repl
   return e || b;
 }
 
+/**
+ * Execute one ComfyUI job against an operator-configured local/LAN endpoint.
+ * Uses `globalThis.fetch` directly (not `guardedFetch` or the outbound HTTP
+ * proxy), matching `src/browser/manager-client.ts`, so default `ssrf_guard=true`
+ * and outbound proxies never block loopback/RFC1918 ComfyUI services.
+ */
 async function runComfyJob(input: {
   baseUrl: string;
   apiKey: string;
@@ -409,93 +414,89 @@ async function runComfyJob(input: {
   refs: LoadedReferenceImage[];
   pollIntervalMs: number;
   timeoutMs: number;
-  dispatcher: ReturnType<typeof buildProxyDispatcher>;
-  signal: AbortSignal;
   agentSignal?: AbortSignal;
 }): Promise<{ bytes: Buffer } | { httpError: ToolTextResult; status: number }> {
   const authHeaders: Record<string, string> = input.apiKey
     ? { authorization: `Bearer ${input.apiKey}` }
     : {};
+  const attempt = composeAbortSignal(input.timeoutMs, input.agentSignal);
+  let promptId: string | undefined;
 
-  // 1. Upload any reference images into ComfyUI's input directory.
-  const uploadedNames: string[] = [];
-  for (const ref of input.refs) {
-    const form = new FormData();
-    form.append("image", new Blob([new Uint8Array(ref.buffer)], { type: ref.mimeType }), ref.filename);
-    form.append("overwrite", "true");
-    const upRes = await guardedFetch(`${input.baseUrl}/upload/image`, {
-      method: "POST",
-      signal: input.signal,
-      headers: authHeaders,
-      body: form,
-      dispatcher: input.dispatcher,
+  try {
+    // 1. Upload any reference images into ComfyUI's input directory.
+    const uploadedNames: string[] = [];
+    for (const ref of input.refs) {
+      const form = new FormData();
+      form.append("image", new Blob([new Uint8Array(ref.buffer)], { type: ref.mimeType }), ref.filename);
+      form.append("overwrite", "true");
+      const upRes = await globalThis.fetch(`${input.baseUrl}/upload/image`, {
+        method: "POST",
+        signal: attempt.signal,
+        headers: authHeaders,
+        body: form,
+      });
+      if (!upRes.ok) {
+        const snippet = await safeReadText(upRes);
+        return {
+          httpError: textError(`ComfyUI /upload/image HTTP ${upRes.status}${snippet ? ` (${snippet})` : ""}`),
+          status: upRes.status,
+        };
+      }
+      const upJson = (await readJsonCapped(upRes, attempt.controller, 1024 * 1024)) as { name?: string };
+      if (!upJson.name) {
+        throw new Error("ComfyUI /upload/image response omitted 'name'");
+      }
+      uploadedNames.push(upJson.name);
+    }
+
+    // 2. Substitute placeholders and submit the prompt graph.
+    const workflow = substituteComfyWorkflow(input.template, {
+      prompt: input.prompt,
+      negativePrompt: input.negativePrompt,
+      width: input.width,
+      height: input.height,
+      seed: input.seed,
+      images: uploadedNames,
     });
-    if (!upRes.ok) {
-      const snippet = await safeReadText(upRes);
+
+    const clientId = randomUUID();
+    const submitRes = await globalThis.fetch(`${input.baseUrl}/prompt`, {
+      method: "POST",
+      signal: attempt.signal,
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        ...authHeaders,
+      },
+      body: JSON.stringify({ prompt: workflow, client_id: clientId }),
+    });
+    if (!submitRes.ok) {
+      const snippet = await safeReadText(submitRes);
       return {
-        httpError: textError(`ComfyUI /upload/image HTTP ${upRes.status}${snippet ? ` (${snippet})` : ""}`),
-        status: upRes.status,
+        httpError: textError(`ComfyUI /prompt HTTP ${submitRes.status}${snippet ? ` (${snippet})` : ""}`),
+        status: submitRes.status,
       };
     }
-    const upJson = (await upRes.json()) as { name?: string };
-    if (!upJson.name) {
-      throw new Error("ComfyUI /upload/image response omitted 'name'");
-    }
-    uploadedNames.push(upJson.name);
-  }
-
-  // 2. Substitute placeholders and submit the prompt graph.
-  const workflow = substituteComfyWorkflow(input.template, {
-    prompt: input.prompt,
-    negativePrompt: input.negativePrompt,
-    width: input.width,
-    height: input.height,
-    seed: input.seed,
-    images: uploadedNames,
-  });
-
-  const clientId = randomUUID();
-  const submitRes = await guardedFetch(`${input.baseUrl}/prompt`, {
-    method: "POST",
-    signal: input.signal,
-    headers: {
-      "content-type": "application/json",
-      accept: "application/json",
-      ...authHeaders,
-    },
-    body: JSON.stringify({ prompt: workflow, client_id: clientId }),
-    dispatcher: input.dispatcher,
-  });
-  if (!submitRes.ok) {
-    const snippet = await safeReadText(submitRes);
-    return {
-      httpError: textError(`ComfyUI /prompt HTTP ${submitRes.status}${snippet ? ` (${snippet})` : ""}`),
-      status: submitRes.status,
+    const submitJson = (await readJsonCapped(submitRes, attempt.controller, 1024 * 1024)) as {
+      prompt_id?: string;
     };
-  }
-  const submitJson = (await submitRes.json()) as { prompt_id?: string; error?: unknown };
-  const promptId = submitJson.prompt_id;
-  if (!promptId) {
-    throw new Error(`ComfyUI /prompt returned no prompt_id (${JSON.stringify(submitJson).slice(0, 300)})`);
-  }
+    promptId = submitJson.prompt_id;
+    if (!promptId) {
+      throw new Error(`ComfyUI /prompt returned no prompt_id (${JSON.stringify(submitJson).slice(0, 300)})`);
+    }
 
-  // 3. Poll /history/<prompt_id> until completed or aborted.
-  let outputImage: ComfyHistoryOutputImage | undefined;
-  try {
+    // 3. Poll /history/<prompt_id> until completed or aborted.
+    let outputImage: ComfyHistoryOutputImage | undefined;
     for (;;) {
-      if (input.signal.aborted) {
-        await bestEffortCancelComfy(input.baseUrl, authHeaders, promptId, input.dispatcher);
-        if (input.agentSignal?.aborted) throw abortError();
-        throw new Error(`ComfyUI job timed out after ${input.timeoutMs}ms`);
+      if (attempt.signal.aborted) {
+        throw abortError();
       }
-
-      const histRes = await guardedFetch(
+      const histRes = await globalThis.fetch(
         `${input.baseUrl}/history/${encodeURIComponent(promptId)}`,
         {
           method: "GET",
-          signal: input.signal,
+          signal: attempt.signal,
           headers: { accept: "application/json", ...authHeaders },
-          dispatcher: input.dispatcher,
         },
       );
       if (!histRes.ok) {
@@ -505,7 +506,10 @@ async function runComfyJob(input: {
           status: histRes.status,
         };
       }
-      const histJson = (await histRes.json()) as Record<string, ComfyHistoryEntry>;
+      const histJson = (await readJsonCapped(histRes, attempt.controller, 4 * 1024 * 1024)) as Record<
+        string,
+        ComfyHistoryEntry
+      >;
       const entry = histJson[promptId];
       if (entry) {
         if (entry.status?.status_str === "error") {
@@ -520,33 +524,19 @@ async function runComfyJob(input: {
         }
       }
 
-      await sleepAbortable(input.pollIntervalMs, input.signal);
+      await sleepAbortable(input.pollIntervalMs, attempt.signal);
     }
-  } catch (error) {
-    if ((error as { name?: string })?.name === "AbortError") {
-      await bestEffortCancelComfy(input.baseUrl, authHeaders, promptId, input.dispatcher);
-      if (input.agentSignal?.aborted) throw abortError();
-      throw new Error(`ComfyUI job timed out after ${input.timeoutMs}ms`);
-    }
-    throw error;
-  }
 
-  // 4. Fetch the generated image bytes from /view.
-  const qs = new URLSearchParams({
-    filename: outputImage.filename,
-    subfolder: outputImage.subfolder ?? "",
-    type: outputImage.type ?? "output",
-  });
-  const viewCtrl = new AbortController();
-  const onAbort = () => viewCtrl.abort();
-  if (input.signal.aborted) viewCtrl.abort();
-  else input.signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    const viewRes = await guardedFetch(`${input.baseUrl}/view?${qs.toString()}`, {
+    // 4. Fetch the generated image bytes from /view.
+    const qs = new URLSearchParams({
+      filename: outputImage.filename,
+      subfolder: outputImage.subfolder ?? "",
+      type: outputImage.type ?? "output",
+    });
+    const viewRes = await globalThis.fetch(`${input.baseUrl}/view?${qs.toString()}`, {
       method: "GET",
-      signal: viewCtrl.signal,
+      signal: attempt.signal,
       headers: authHeaders,
-      dispatcher: input.dispatcher,
     });
     if (!viewRes.ok) {
       const snippet = await safeReadText(viewRes);
@@ -555,10 +545,23 @@ async function runComfyJob(input: {
         status: viewRes.status,
       };
     }
-    const bytes = await readBytesCapped(viewRes, viewCtrl);
+    const bytes = await readBytesCapped(viewRes, attempt.controller);
+
+    // 5. Best-effort cleanup of this job's history entry so prompts don't linger in ComfyUI memory.
+    void bestEffortDeleteHistory(input.baseUrl, authHeaders, promptId);
+
     return { bytes };
+  } catch (error) {
+    if ((error as { name?: string })?.name === "AbortError") {
+      if (promptId) {
+        await bestEffortCancelComfy(input.baseUrl, authHeaders, promptId);
+      }
+      if (input.agentSignal?.aborted) throw abortError();
+      throw new Error(`ComfyUI job timed out after ${input.timeoutMs}ms`);
+    }
+    throw error;
   } finally {
-    input.signal.removeEventListener("abort", onAbort);
+    attempt.cleanup();
   }
 }
 
@@ -576,28 +579,80 @@ function findFirstOutputImage(entry: ComfyHistoryEntry): ComfyHistoryOutputImage
   return tempFallback;
 }
 
+/**
+ * Targeted ComfyUI cancellation: remove `promptId` from pending queue, and
+ * ONLY interrupt execution if `promptId` is currently the running job (with
+ * explicit `{"prompt_id": promptId}` payload) so a concurrent user's GPU job is
+ * never killed by someone else's abort.
+ */
 async function bestEffortCancelComfy(
   baseUrl: string,
   authHeaders: Record<string, string>,
   promptId: string,
-  dispatcher: ReturnType<typeof buildProxyDispatcher>,
 ): Promise<void> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 3000);
   try {
-    await guardedFetch(`${baseUrl}/queue`, {
-      method: "POST",
-      signal: ctrl.signal,
-      headers: { "content-type": "application/json", ...authHeaders },
-      body: JSON.stringify({ delete: [promptId] }),
-      dispatcher,
-    }).catch(() => {});
-    await guardedFetch(`${baseUrl}/interrupt`, {
-      method: "POST",
-      signal: ctrl.signal,
-      headers: authHeaders,
-      dispatcher,
-    }).catch(() => {});
+    const delRes = await globalThis
+      .fetch(`${baseUrl}/queue`, {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: { "content-type": "application/json", ...authHeaders },
+        body: JSON.stringify({ delete: [promptId] }),
+      })
+      .catch(() => undefined);
+    await delRes?.body?.cancel().catch(() => {});
+
+    const qRes = await globalThis
+      .fetch(`${baseUrl}/queue`, {
+        method: "GET",
+        signal: ctrl.signal,
+        headers: { accept: "application/json", ...authHeaders },
+      })
+      .catch(() => undefined);
+    if (!qRes?.ok) {
+      await qRes?.body?.cancel().catch(() => {});
+      return;
+    }
+    const qJson = (await readJsonCapped(qRes, ctrl, 1024 * 1024).catch(() => undefined)) as
+      | { queue_running?: unknown[][] }
+      | undefined;
+    const isRunningOurs = (qJson?.queue_running ?? []).some(
+      (item) => Array.isArray(item) && item[1] === promptId,
+    );
+    if (isRunningOurs) {
+      const intRes = await globalThis
+        .fetch(`${baseUrl}/interrupt`, {
+          method: "POST",
+          signal: ctrl.signal,
+          headers: { "content-type": "application/json", ...authHeaders },
+          body: JSON.stringify({ prompt_id: promptId }),
+        })
+        .catch(() => undefined);
+      await intRes?.body?.cancel().catch(() => {});
+    }
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function bestEffortDeleteHistory(
+  baseUrl: string,
+  authHeaders: Record<string, string>,
+  promptId: string,
+): Promise<void> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 2000);
+  try {
+    const res = await globalThis
+      .fetch(`${baseUrl}/history`, {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: { "content-type": "application/json", ...authHeaders },
+        body: JSON.stringify({ delete: [promptId] }),
+      })
+      .catch(() => undefined);
+    await res?.body?.cancel().catch(() => {});
   } finally {
     clearTimeout(t);
   }
