@@ -2358,6 +2358,13 @@ const ImageGenToolConfigSchema = StrictObject({
 });
 
 const ImageGenSchema = StrictObject({
+  /**
+   * Whether legacy `[image_gen.models]` (`image_generate`) is registered.
+   * Defaults to true when `[image_gen.tools]` is empty/absent, and false when
+   * `[image_gen.tools]` declares v2 tools (so baked defaults in 00-defaults.toml
+   * do not leave a stale `image_generate` alongside v2 tools).
+   */
+  legacy_enabled: Type.Optional(Type.Boolean()),
   models: Type.Optional(
     StrictObject({
       pro: Type.String({ minLength: 1 }),

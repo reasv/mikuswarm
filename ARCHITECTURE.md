@@ -391,7 +391,7 @@ user_profiles?: { root_dir?, default_excerpt_chars?, max_excerpt_chars?,
 danbooru?:      { base_url?, login?, api_key?, max_regular_tags?, default_limit?,
                   default_order?, download_subdir?, min_request_interval_ms?,
                   max_in_flight?, suggest_on_empty?, max_suggestions? }
-image_gen?:     { models?: { pro, flash },                  // legacy Gemini tiers (optional); see §10
+image_gen?:     { legacy_enabled?, models?: { pro, flash }, // legacy Gemini tiers (default off when tools is set); see §10
                   tools?: Record<name, {                    // spec IMAGE-GEN-V2: named model-specific image tools
                     enabled?, kind: "openrouter-images"|"novelai"|"comfyui"|"gemini",
                     model, models?, default_model?, label?, description?, skill?,

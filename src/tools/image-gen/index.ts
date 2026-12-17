@@ -55,8 +55,10 @@ export function prepareImageGenRegistry(
     return { legacyEnabled: false, tools: [], toolNames: [] };
   }
 
+  const hasV2Tools = Object.keys(imageGen.tools ?? {}).length > 0;
+  const wantLegacy = imageGen.legacy_enabled ?? !hasV2Tools;
   let legacyEnabled = false;
-  if (imageGen.models) {
+  if (wantLegacy && imageGen.models) {
     const proChain = resolveModelChain(imageGen.models.pro, config.models);
     const flashChain = resolveModelChain(imageGen.models.flash, config.models);
     if (chainHasApiKey(proChain) || chainHasApiKey(flashChain)) {
