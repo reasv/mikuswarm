@@ -9,6 +9,7 @@ import {
 } from "../../agent/model-fallback.js";
 import { computeUsageCost } from "../../agent/usage.js";
 import { assembleAnimaPrompt, type AnimaRating } from "./anima-prompt.js";
+import type { ComfyFairQueuePool } from "./comfy-queue.js";
 import type { BooruTagIndex } from "./tag-index.js";
 import {
   DEFAULT_TIMEOUT_MS,
@@ -78,6 +79,8 @@ export interface ComfyUiImageToolConfig {
   stripScoreTags?: boolean;
   defaultQualityPrefix?: string;
   tagIndex?: BooruTagIndex;
+  /** Optional per-endpoint fair queue pool shared across sessions/agents (serializes local GPU fairly across users). */
+  fairQueuePool?: ComfyFairQueuePool;
 }
 
 interface ComfyUiParams {
@@ -495,25 +498,38 @@ export function createComfyUiImageTool(
             },
             async (member) => {
               billed = member;
+              lastHttpError = undefined;
               const baseUrl = member.config.endpoint.replace(/\/+$/, "");
               const apiKey = member.config.api_key;
-              const res = await runComfyJob({
-                baseUrl,
-                apiKey,
-                template: activeTemplate,
-                prompt,
-                negativePrompt,
-                width,
-                height,
-                seed,
-                hiresWidth,
-                hiresHeight,
-                hiresSeed,
-                refs,
-                pollIntervalMs,
-                timeoutMs,
-                agentSignal,
-              });
+              const executeJob = () =>
+                runComfyJob({
+                  baseUrl,
+                  apiKey,
+                  template: activeTemplate,
+                  prompt,
+                  negativePrompt,
+                  width,
+                  height,
+                  seed,
+                  hiresWidth,
+                  hiresHeight,
+                  hiresSeed,
+                  refs,
+                  pollIntervalMs,
+                  timeoutMs,
+                  agentSignal,
+                });
+              const res = cfg.fairQueuePool
+                ? await cfg.fairQueuePool.get(baseUrl).run(
+                    context.requestUserKey ??
+                      (context.agentSessionId ? `session:${context.agentSessionId}` : "anonymous"),
+                    executeJob,
+                    {
+                      signal: agentSignal,
+                      maxWaitMs: Math.max(300_000, timeoutMs, context.maxWaitMs ?? 0),
+                    },
+                  )
+                : await executeJob();
               if ("httpError" in res) {
                 lastHttpError = { member: member.logicalId, result: res.httpError };
                 const kind = res.status === 400 || res.status === 422 ? "content" : "environmental";

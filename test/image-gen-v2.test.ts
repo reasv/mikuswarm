@@ -11,6 +11,8 @@ import {
   createOpenRouterImageTool,
   createNovelAiImageTool,
   createComfyUiImageTool,
+  ComfyFairQueue,
+  ComfyFairQueuePool,
   createImageTagsTool,
   BooruTagIndex,
   assembleAnimaPrompt,
@@ -1226,5 +1228,105 @@ describe("IMAGE-GEN-V2: Local booru tag index, image_tags tool & structured Anim
       server.close();
       await fs.rm(ws, { recursive: true, force: true });
     }
+  });
+
+  it("ComfyFairQueue enforces concurrency=1, interleaves users fairly, prevents idle credit hoarding, and cancels queued waiters cleanly", async () => {
+    const q = new ComfyFairQueue(1);
+    const order: string[] = [];
+    let active = 0;
+    let peakActive = 0;
+
+    const makeJob = (label: string, delayMs = 25) => async () => {
+      active += 1;
+      peakActive = Math.max(peakActive, active);
+      order.push(label);
+      await new Promise((r) => setTimeout(r, delayMs));
+      active -= 1;
+      return label;
+    };
+
+    // User A submits 3 jobs; User B submits 1 job while A1 is running -> B1 must run immediately after A1!
+    const pA1 = q.run("user:A", makeJob("A1", 35));
+    const pA2 = q.run("user:A", makeJob("A2", 15));
+    const pA3 = q.run("user:A", makeJob("A3", 15));
+    const pB1 = q.run("user:B", makeJob("B1", 15));
+
+    // User C submits a job and aborts it while queued -> must never execute
+    const ac = new AbortController();
+    const pCanceled = q.run("user:C", makeJob("C-aborted", 10), { signal: ac.signal });
+    ac.abort();
+    await assert.rejects(pCanceled, /abort/i);
+
+    // User D submits a job with a tiny maxWaitMs -> must time out cleanly while queued
+    const pTimedOut = q.run("user:D", makeJob("D-timeout", 10), { maxWaitMs: 5 });
+    await assert.rejects(pTimedOut, /queue wait timed out/i);
+
+    await Promise.all([pA1, pA2, pA3, pB1]);
+    assert.equal(peakActive, 1);
+    assert.deepEqual(order, ["A1", "B1", "A2", "A3"]);
+    assert.equal(q.activeCount, 0);
+    assert.equal(q.pendingCount, 0);
+    // Idle drain resets virtualFinish cleanly (zero unbounded map growth & zero cross-idle debt)
+    assert.equal(q.trackedUserCount, 0);
+
+    // Returning idle User E arrives while A is running and queues E1, E2 alongside A4 ->
+    // E must NOT get idle credit to run both E1 and E2 ahead of A4 (alternates cleanly: A_head, E1, A4, E2)
+    order.length = 0;
+    const pHead = q.run("user:A", makeJob("A_head", 30));
+    const pA4 = q.run("user:A", makeJob("A4", 15));
+    const pE1 = q.run("user:E", makeJob("E1", 15));
+    const pE2 = q.run("user:E", makeJob("E2", 15));
+    await Promise.all([pHead, pA4, pE1, pE2]);
+    assert.deepEqual(order, ["A_head", "E1", "A4", "E2"]);
+
+    // GPU-time-weighted fairness: User A runs 36s HQ jobs while User B runs 12s standard jobs ->
+    // B gets 3× 12s turns before A's 2nd 36s turn so GPU seconds stay balanced!
+    let fakeNow = 0;
+    const wq = new ComfyFairQueue(1, () => fakeNow);
+    const wOrder: string[] = [];
+    const makeTimed = (label: string, gpuMs: number) => async () => {
+      wOrder.push(label);
+      await new Promise((r) => setTimeout(r, 5));
+      fakeNow += gpuMs;
+    };
+    const wJobs = [
+      wq.run("user:hq", makeTimed("HQ1", 36_000)),
+      wq.run("user:hq", makeTimed("HQ2", 36_000)),
+      wq.run("user:std", makeTimed("STD1", 12_000)),
+      wq.run("user:std", makeTimed("STD2", 12_000)),
+      wq.run("user:std", makeTimed("STD3", 12_000)),
+      wq.run("user:std", makeTimed("STD4", 12_000)),
+    ];
+    await Promise.all(wJobs);
+    assert.deepEqual(wOrder, ["HQ1", "STD1", "STD2", "STD3", "HQ2", "STD4"]);
+    assert.equal(wq.trackedUserCount, 0);
+
+    // maxInFlight=2 charges concurrent jobs from the same user additively (no dropped charge)
+    let fakeNow2 = 0;
+    const q2 = new ComfyFairQueue(2, () => fakeNow2);
+    const order2: string[] = [];
+    const gates: Array<() => void> = [];
+    const hold = (label: string, gpuMs: number) => async () => {
+      order2.push(label);
+      await new Promise<void>((r) => gates.push(r));
+      fakeNow2 += gpuMs;
+    };
+    const q2A1 = q2.run("user:A", hold("A1", 20_000));
+    const q2A2 = q2.run("user:A", hold("A2", 20_000));
+    // Wait until both A1 and A2 are active, then queue A3 and B1, B2
+    await new Promise((r) => setTimeout(r, 10));
+    const q2A3 = q2.run("user:A", async () => { order2.push("A3"); });
+    const q2B1 = q2.run("user:B", async () => { order2.push("B1"); fakeNow2 += 10_000; });
+    const q2B2 = q2.run("user:B", async () => { order2.push("B2"); fakeNow2 += 10_000; });
+    // Release A1 & A2 so A accrues 40s total -> both B1 & B2 (0s, 10s) must run before A3 (40s)!
+    gates.shift()!();
+    gates.shift()!();
+    await Promise.all([q2A1, q2A2, q2A3, q2B1, q2B2]);
+    assert.deepEqual(order2.slice(2), ["B1", "B2", "A3"]);
+
+    // ComfyFairQueuePool normalizes endpoints across trailing slashes and casing
+    const pool = new ComfyFairQueuePool();
+    assert.equal(pool.get("http://ComfyUI:8188/"), pool.get("http://comfyui:8188"));
+    assert.notEqual(pool.get("http://comfyui:8188"), pool.get("http://comfyui:8189"));
   });
 });

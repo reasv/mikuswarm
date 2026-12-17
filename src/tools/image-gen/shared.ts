@@ -87,6 +87,8 @@ export interface ImageGenCommonContext {
   isModelAvailable?: (logicalId: string) => boolean;
   /** Per-user imagen budget & tiering gate (`[[image_gen_user_limits]]`). */
   checkUserLimit?: ImageGenUserLimitGate;
+  /** Stable per-user identity key for local GPU fair queueing (e.g. `user:<senderId>`). */
+  requestUserKey?: string;
 }
 
 export function costRatesOf(config: ModelChainEntry["config"]): CostRates {

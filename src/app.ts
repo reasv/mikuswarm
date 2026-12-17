@@ -7560,6 +7560,9 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             agentSessionId: sessionId,
             recordToolUsage,
             checkUserLimit,
+            requestUserKey: imgUserCtx?.userId
+              ? `user:${imgUserCtx.userId}`
+              : `agent:${sessionAgentName ?? "default"}`,
           },
           makeBudgetChecks: (toolName) => ({
             checkBudget: makeToolBudgetCheck(toolName, inbound.timelineKey, sessionType),

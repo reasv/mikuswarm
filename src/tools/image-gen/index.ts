@@ -16,6 +16,7 @@ import { createImageGenTool } from "../image-gen.js";
 import { createOpenRouterImageTool } from "./openrouter.js";
 import { createNovelAiImageTool } from "./novelai.js";
 import { createComfyUiImageTool } from "./comfyui.js";
+import { ComfyFairQueuePool } from "./comfy-queue.js";
 import { BooruTagIndex } from "./tag-index.js";
 import { createImageTagsTool } from "./tag-tool.js";
 import type { ImageGenCommonContext } from "./shared.js";
@@ -29,6 +30,7 @@ export {
   substituteComfyWorkflow,
   workflowAcceptsImages,
 } from "./comfyui.js";
+export { ComfyFairQueue, ComfyFairQueuePool } from "./comfy-queue.js";
 export { extractFirstImageFromZip } from "./zip.js";
 export {
   BooruTagIndex,
@@ -74,6 +76,8 @@ export interface PreparedImageGenRegistry {
   tagIndex?: BooruTagIndex;
   /** Tool name for the local tag lookup tool when `tagIndex` is active (default `"image_tags"`). */
   tagToolName?: string;
+  /** Shared per-endpoint Start-Time Fair Queue pool for ComfyUI tools across all agents/sessions. */
+  comfyFairQueuePool: ComfyFairQueuePool;
 }
 
 const TOOL_NAME_RE = /^[a-z][a-z0-9_]*$/;
@@ -137,9 +141,16 @@ export function prepareImageGenRegistry(
   config: AppConfig,
   opts: { configDir?: string; logger?: Logger } = {},
 ): PreparedImageGenRegistry {
+  const comfyFairQueuePool = new ComfyFairQueuePool();
   const imageGen = config.image_gen;
   if (!imageGen) {
-    return { legacyEnabled: false, tools: [], toolNames: [], allConfiguredToolNames: [] };
+    return {
+      legacyEnabled: false,
+      tools: [],
+      toolNames: [],
+      allConfiguredToolNames: [],
+      comfyFairQueuePool,
+    };
   }
 
   const hasV2Tools = Object.keys(imageGen.tools ?? {}).length > 0;
@@ -314,7 +325,15 @@ export function prepareImageGenRegistry(
     }
   }
 
-  return { legacyEnabled, tools, toolNames, allConfiguredToolNames, tagIndex, tagToolName };
+  return {
+    legacyEnabled,
+    tools,
+    toolNames,
+    allConfiguredToolNames,
+    tagIndex,
+    tagToolName,
+    comfyFairQueuePool,
+  };
 }
 
 /** Resolve the catalog entries (toolName, primary logicalModelId, skill) for an agent. */
@@ -475,6 +494,7 @@ export function buildSessionImageGenTools(input: {
           stripScoreTags: tc.strip_score_tags,
           defaultQualityPrefix: tc.default_quality_prefix,
           tagIndex: input.registry.tagIndex,
+          fairQueuePool: input.registry.comfyFairQueuePool,
         }),
       );
     } else if (tc.kind === "gemini") {
