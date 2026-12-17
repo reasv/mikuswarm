@@ -315,7 +315,9 @@ export function createOpenRouterImageTool(
           images: 1,
         };
         const cost =
-          typeof extracted.reportedCost === "number" && Number.isFinite(extracted.reportedCost)
+          typeof extracted.reportedCost === "number" &&
+          Number.isFinite(extracted.reportedCost) &&
+          extracted.reportedCost >= 0
             ? extracted.reportedCost
             : computeUsageCost(costRatesOf(billed.config), usage).total;
         try {
