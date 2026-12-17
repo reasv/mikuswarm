@@ -329,6 +329,12 @@ export interface EditorSkillActivationOptions {
   getRegistry: () => DynamicToolRegistry | undefined;
   logger?: Logger;
   sessionId: string;
+  formatPostLoadNote?: (info: {
+    skillName: string;
+    addedToolNames: string[];
+    alreadyLoaded: string[];
+    catalogToolNames: readonly string[];
+  }) => string | undefined;
 }
 
 /**
@@ -390,13 +396,23 @@ export function wrapEditorWithSkillActivation(
         names,
         tokenEstimate: renderToolBlock(added).tokenEstimate,
       });
+      const postNote = options.formatPostLoadNote?.({
+        skillName:
+          typeof parsed.frontmatter.name === "string" ? parsed.frontmatter.name : args.path,
+        addedToolNames: names,
+        alreadyLoaded: [],
+        catalogToolNames: registry.catalogNames(),
+      });
+      const noteText = postNote
+        ? `[This file declares tools; they are now loaded and directly callable: ${names.join(", ")}]\n\n${postNote}`
+        : `[This file declares tools; they are now loaded and directly callable: ${names.join(", ")}]`;
       return {
         ...result,
         content: [
           ...result.content,
           {
             type: "text",
-            text: `[This file declares tools; they are now loaded and directly callable: ${names.join(", ")}]`,
+            text: noteText,
           },
         ],
         addedToolNames: names,

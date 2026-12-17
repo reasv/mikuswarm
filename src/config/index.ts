@@ -9,6 +9,8 @@ export type {
   BrowserConfig,
   ProactiveConfig,
   ProactiveChannelConfig,
+  ImageGenToolConfig,
+  ImageGenUserLimitRuleConfig,
 } from "./schema.js";
 export {
   redactSecrets,

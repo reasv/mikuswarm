@@ -41,3 +41,19 @@ export {
   type NormalizeUserLimitsResult,
   type RawUserLimitRule,
 } from "./normalize-user-limits.js";
+// Per-user imagen budgets & tool tiering (spec IMAGE-GEN-V2 §4).
+export {
+  ImageGenUserLimitEngine,
+  normalizeImageGenUserLimits,
+  type RawImageGenUserLimitRule,
+  type RawImageGenLimitConstraint,
+  type NormalizedImageGenUserLimitRule,
+  type NormalizedImageGenConstraint,
+  type NormalizeImageGenUserLimitsOptions,
+  type NormalizeImageGenUserLimitsResult,
+  type ImageToolCatalogEntry,
+  type ImageToolQuotaSummary,
+  type ImageGenUserLimitCheckResult,
+  type ImageGenUserLimitGate,
+  type ImageGenUserLimitEngineOptions,
+} from "./image-gen-user-limits.js";

@@ -23,6 +23,7 @@ import {
 import { sniffImageMime } from "../media/sniff.js";
 import type { Logger } from "../observability/logger.js";
 import { computeUsageCost, type CostRates, type RawTokenUsage } from "../agent/usage.js";
+import type { ImageGenUserLimitGate } from "../budget/image-gen-user-limits.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -211,6 +212,12 @@ export interface ImageGenToolContext {
    * Budget availability by logical id (spec §3/§7) — skips an over-cap member.
    */
   isModelAvailable?: (logicalId: string) => boolean;
+  /** Per-user imagen budget & access gate (spec IMAGE-GEN-V2 §4). */
+  checkUserLimit?: ImageGenUserLimitGate;
+  /** Optional override tool name (defaults to "image_generate"). */
+  toolName?: string;
+  label?: string;
+  description?: string;
   /**
    * Per-tier resolved model chains (spec MODEL-FALLBACK §2.3): each alias points
    * at a `[models.*]` head plus its `fallback` members (connection + cost +
@@ -309,10 +316,15 @@ export function createImageGenTool(context: ImageGenToolContext): AgentTool {
   // chat turn at a queued admission for a full probe window.
   const admissionMaxWaitMs = context.maxWaitMs ?? 120_000;
 
+const DEFAULT_IMAGE_GEN_TOOL_NAME = "image_generate";
+
+  const toolName = context.toolName ?? DEFAULT_IMAGE_GEN_TOOL_NAME;
+
   return {
-    name: "image_generate",
-    label: "Generate image",
+    name: toolName,
+    label: context.label ?? "Generate image",
     description:
+      context.description ??
       "Generate or edit an image with Google's Gemini \"nano banana\" models. " +
       "Provide a 'prompt' to generate from text. To EDIT, also pass 'images' (1–6 workspace paths or URLs) — " +
       "the prompt becomes the edit instruction. Defaults to the high-quality 'pro' model; pass model:'flash' for " +
@@ -324,7 +336,7 @@ export function createImageGenTool(context: ImageGenToolContext): AgentTool {
       const params = rawParams as ImageGenParams;
       const prompt = params.prompt?.trim();
       if (!prompt) {
-        return textError("image_generate requires a non-empty 'prompt'.");
+        return textError(`${toolName} requires a non-empty 'prompt'.`);
       }
       const alias: ModelAlias = params.model ?? "pro";
       const chain = context.chains[alias]!;
@@ -333,6 +345,11 @@ export function createImageGenTool(context: ImageGenToolContext): AgentTool {
         return textError(
           "image_size '512' is only supported by the flash model. Use model:'flash', or choose 1K/2K/4K.",
         );
+      }
+
+      if (context.checkUserLimit) {
+        const verdict = context.checkUserLimit(toolName, tierLabel);
+        if (!verdict.allowed) return textError(verdict.message);
       }
 
       // Period-budget gate (spec USAGE-COST-LIMITS §6.3): refuse the paid call as
@@ -467,7 +484,7 @@ export function createImageGenTool(context: ImageGenToolContext): AgentTool {
         try {
           context.recordToolUsage({
             agentSessionId: context.agentSessionId ?? null,
-            toolName: "image_generate",
+            toolName,
             toolCallId: toolCallId ?? null,
             modelId: billed.config.id,
             logicalModelId: billed.logicalId,

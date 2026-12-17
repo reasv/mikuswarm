@@ -1,0 +1,622 @@
+import { randomUUID } from "node:crypto";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { Type } from "@earendil-works/pi-ai";
+import { buildProxyDispatcher } from "../../enrichment/fetch-client.js";
+import { guardedFetch } from "../ssrf.js";
+import {
+  runFetchWithFallback,
+  type FetchChainMember,
+  type ModelChainEntry,
+} from "../../agent/model-fallback.js";
+import { computeUsageCost } from "../../agent/usage.js";
+import {
+  DEFAULT_TIMEOUT_MS,
+  abortError,
+  composeAbortSignal,
+  conditionInlinePreview,
+  costRatesOf,
+  errMessage,
+  loadReferenceImages,
+  normalizeSubdir,
+  readBytesCapped,
+  readJsonCapped,
+  safeReadText,
+  saveGeneratedImage,
+  textError,
+  type ImageGenCommonContext,
+  type LoadedReferenceImage,
+  type ToolTextResult,
+} from "./shared.js";
+
+const DEFAULT_ASPECT_RATIOS: Record<string, [number, number]> = {
+  "1:1": [1024, 1024],
+  "2:3": [832, 1216],
+  "3:2": [1216, 832],
+  "3:4": [896, 1152],
+  "4:3": [1152, 896],
+  "9:16": [768, 1344],
+  "16:9": [1344, 768],
+};
+
+export interface ComfyUiImageToolConfig {
+  toolName: string;
+  label?: string;
+  description?: string;
+  chains: Record<string, ModelChainEntry[]>;
+  defaultAlias: string;
+  workflowTemplate: Record<string, unknown>;
+  defaultWidth?: number;
+  defaultHeight?: number;
+  aspectRatios?: Record<string, [number, number]>;
+  defaultNegativePrompt?: string;
+  pollIntervalMs?: number;
+  timeoutMs?: number;
+  outputSubdir?: string;
+  maxInputImages?: number;
+}
+
+interface ComfyUiParams {
+  prompt?: string;
+  negative_prompt?: string;
+  replace_negative?: boolean;
+  aspect_ratio?: string;
+  seed?: number;
+  images?: string[];
+  filename?: string;
+}
+
+interface ComfyHistoryOutputImage {
+  filename: string;
+  subfolder?: string;
+  type?: string;
+}
+
+interface ComfyHistoryEntry {
+  status?: {
+    status_str?: string;
+    completed?: boolean;
+    messages?: unknown[];
+  };
+  outputs?: Record<
+    string,
+    {
+      images?: ComfyHistoryOutputImage[];
+    }
+  >;
+}
+
+/**
+ * Inspect whether a workflow template contains `{{image_0}}` (or higher) input
+ * placeholders, so the tool only exposes the `images` parameter when the
+ * workflow actually consumes reference images.
+ */
+export function workflowAcceptsImages(template: Record<string, unknown>): boolean {
+  return /\{\{image_\d+\}\}/.test(JSON.stringify(template));
+}
+
+/**
+ * Deep-clone a ComfyUI API workflow JSON object and replace template tokens:
+ *   - Exact-token numeric fields (`"{{width}}"`, `"{{height}}"`, `"{{seed}}"`)
+ *     become JSON numbers.
+ *   - String fields containing `{{prompt}}`, `{{negative_prompt}}`,
+ *     `{{image_0}}`, etc. are interpolated as strings.
+ */
+export function substituteComfyWorkflow(
+  template: Record<string, unknown>,
+  vars: {
+    prompt: string;
+    negativePrompt: string;
+    width: number;
+    height: number;
+    seed: number;
+    images?: string[];
+  },
+): Record<string, unknown> {
+  const numericTokens: Record<string, number> = {
+    "{{width}}": vars.width,
+    "{{height}}": vars.height,
+    "{{seed}}": vars.seed,
+  };
+  const stringTokens: Record<string, string> = {
+    "{{prompt}}": vars.prompt,
+    "{{negative_prompt}}": vars.negativePrompt,
+    "{{width}}": String(vars.width),
+    "{{height}}": String(vars.height),
+    "{{seed}}": String(vars.seed),
+  };
+  for (let i = 0; i < (vars.images?.length ?? 0); i++) {
+    stringTokens[`{{image_${i}}}`] = vars.images![i]!;
+  }
+
+  const walk = (node: unknown): unknown => {
+    if (typeof node === "string") {
+      if (node in numericTokens) return numericTokens[node];
+      let out = node;
+      for (const [token, val] of Object.entries(stringTokens)) {
+        if (out.includes(token)) out = out.split(token).join(val);
+      }
+      return out;
+    }
+    if (Array.isArray(node)) return node.map(walk);
+    if (node && typeof node === "object") {
+      const result: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        result[k] = walk(v);
+      }
+      return result;
+    }
+    return node;
+  };
+
+  return walk(template) as Record<string, unknown>;
+}
+
+export function createComfyUiImageTool(
+  context: ImageGenCommonContext,
+  cfg: ComfyUiImageToolConfig,
+): AgentTool {
+  const aliases = Object.keys(cfg.chains);
+  if (aliases.length === 0 || !cfg.chains[cfg.defaultAlias]?.length) {
+    throw new Error(`${cfg.toolName}: default model chain "${cfg.defaultAlias}" is missing.`);
+  }
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const pollIntervalMs = Math.max(200, cfg.pollIntervalMs ?? 1000);
+  const outputSubdir = normalizeSubdir(cfg.outputSubdir);
+  const aspectRatios = cfg.aspectRatios ?? DEFAULT_ASPECT_RATIOS;
+  const aspectEnum = Object.keys(aspectRatios);
+  const defaultWidth = cfg.defaultWidth ?? 832;
+  const defaultHeight = cfg.defaultHeight ?? 1216;
+  const supportsImages = workflowAcceptsImages(cfg.workflowTemplate);
+  const maxInputImages = Math.max(1, Math.min(6, cfg.maxInputImages ?? 4));
+  const dispatcher = buildProxyDispatcher(context.httpProxyUrl);
+
+  const parameters = Type.Object(
+    {
+      prompt: Type.String({
+        minLength: 1,
+        description: "Positive prompt describing the image to generate.",
+      }),
+      negative_prompt: Type.Optional(
+        Type.String({
+          description:
+            "Optional extra negative tags appended to the workflow default negative prompt (or replacing it if replace_negative=true).",
+        }),
+      ),
+      replace_negative: Type.Optional(
+        Type.Boolean({
+          description: "If true, replace the default negative prompt with negative_prompt.",
+        }),
+      ),
+      aspect_ratio: Type.Optional(
+        Type.Unsafe<string>({
+          type: "string",
+          enum: aspectEnum,
+          description: `Output aspect ratio (${aspectEnum.join(", ")}). Omit for default (${defaultWidth}x${defaultHeight}).`,
+        }),
+      ),
+      seed: Type.Optional(
+        Type.Integer({ minimum: 0, maximum: 2147483647, description: "Optional integer seed for reproducible variations." }),
+      ),
+      filename: Type.Optional(
+        Type.String({ description: "Optional output filename stem (no extension needed)." }),
+      ),
+      ...(supportsImages
+        ? {
+            images: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: maxInputImages,
+                description: `Optional reference images (1–${maxInputImages} workspace paths or URLs) uploaded into the ComfyUI workflow.`,
+              }),
+            ),
+          }
+        : {}),
+    },
+    { additionalProperties: false },
+  );
+
+  return {
+    name: cfg.toolName,
+    label: cfg.label ?? "Generate image (ComfyUI)",
+    description:
+      cfg.description ??
+      "Generate an image using a local ComfyUI workflow. Saves the image to the workspace and returns an inline preview; " +
+        "call send_message with 'media' to post it to the chat.",
+    parameters,
+    execute: async (toolCallId, rawParams, agentSignal) => {
+      const params = rawParams as ComfyUiParams;
+      const prompt = params.prompt?.trim();
+      if (!prompt) return textError(`${cfg.toolName} requires a non-empty 'prompt'.`);
+
+      const chain = cfg.chains[cfg.defaultAlias]!;
+      const tierLabel = chain[0]!.logicalId;
+
+      if (context.checkUserLimit) {
+        const verdict = context.checkUserLimit(cfg.toolName, tierLabel);
+        if (!verdict.allowed) return textError(verdict.message);
+      }
+
+      if (context.checkBudget) {
+        const available = chain.some((m) => !context.checkBudget!(m.logicalId));
+        if (!available) {
+          const msg = context.checkBudget(chain[0]!.logicalId);
+          if (msg) return textError(msg);
+        }
+      }
+
+      let refs: LoadedReferenceImage[] = [];
+      if (supportsImages && params.images && params.images.length > 0) {
+        try {
+          refs = await loadReferenceImages(params.images, context, dispatcher);
+        } catch (error) {
+          return textError(`Failed to load reference image: ${errMessage(error)}`);
+        }
+      }
+
+      const [width, height] = params.aspect_ratio && aspectRatios[params.aspect_ratio]
+        ? aspectRatios[params.aspect_ratio]!
+        : [defaultWidth, defaultHeight];
+      const seed = params.seed ?? Math.floor(Math.random() * 2147483647);
+      const negativePrompt = mergeNegative(
+        cfg.defaultNegativePrompt,
+        params.negative_prompt,
+        params.replace_negative === true,
+      );
+
+      const overall = composeAbortSignal(timeoutMs, agentSignal);
+      let billed: FetchChainMember | undefined;
+      let lastHttpError: { member: string; result: ToolTextResult } | undefined;
+      let rawBuffer: Buffer;
+
+      try {
+        rawBuffer = await runFetchWithFallback<Buffer>(
+          chain,
+          {
+            consumer: `${cfg.toolName}:comfyui`,
+            priority: "interactive",
+            // Local ComfyUI manages its own GPU queue; do not contend for the cloud LLM scheduler.
+            scheduler: undefined,
+            isModelAvailable: context.isModelAvailable,
+            probeBackoffMaxMs: (c) => c.llm_probe_backoff_max_ms,
+            signal: overall.signal,
+            ...(context.logger ? { logger: context.logger } : {}),
+            ...(context.agentSessionId ? { sessionId: context.agentSessionId } : {}),
+          },
+          async (member) => {
+            billed = member;
+            const baseUrl = member.config.endpoint.replace(/\/+$/, "");
+            const apiKey = member.config.api_key;
+            const res = await runComfyJob({
+              baseUrl,
+              apiKey,
+              template: cfg.workflowTemplate,
+              prompt,
+              negativePrompt,
+              width,
+              height,
+              seed,
+              refs,
+              pollIntervalMs,
+              timeoutMs,
+              dispatcher,
+              signal: overall.signal,
+              agentSignal,
+            });
+            if ("httpError" in res) {
+              lastHttpError = { member: member.logicalId, result: res.httpError };
+              const kind = res.status === 400 || res.status === 422 ? "content" : "environmental";
+              return {
+                ok: false,
+                kind,
+                status: res.status,
+                error: new Error(`ComfyUI HTTP ${res.status}`),
+              };
+            }
+            return { ok: true, value: res.bytes };
+          },
+        );
+      } catch (error) {
+        if (lastHttpError) {
+          return textError(
+            `${cfg.toolName} failed (model ${tierLabel}, member ${lastHttpError.member}): ${lastHttpError.result.details.error}`,
+          );
+        }
+        return textError(`${cfg.toolName} request failed (model ${tierLabel}): ${errMessage(error)}`);
+      } finally {
+        overall.cleanup();
+      }
+
+      let saved: { relPath: string; mimeType: string; ext: string };
+      try {
+        saved = await saveGeneratedImage({
+          workspaceRoot: context.workspaceRoot,
+          outputSubdir,
+          filenameHint: params.filename,
+          rawBuffer,
+          declaredMimeType: "image/png",
+        });
+      } catch (error) {
+        return textError(`Generated the image but failed to save it: ${errMessage(error)}`);
+      }
+
+      if (context.recordToolUsage && billed) {
+        const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, images: 1 };
+        const cost = computeUsageCost(costRatesOf(billed.config), usage).total;
+        try {
+          context.recordToolUsage({
+            agentSessionId: context.agentSessionId ?? null,
+            toolName: cfg.toolName,
+            toolCallId: toolCallId ?? null,
+            modelId: billed.config.id,
+            logicalModelId: billed.logicalId,
+            provider: billed.config.provider ?? "comfyui",
+            usage,
+            cost,
+            ref: saved.relPath,
+          });
+        } catch {
+          /* non-fatal */
+        }
+      }
+
+      const { inline, inlineError } = await conditionInlinePreview(rawBuffer, context);
+      const lines = [
+        `## Local image generation (${cfg.toolName})`,
+        "",
+        `Saved to \`${saved.relPath}\` using \`${billed?.config.id ?? tierLabel}\`.`,
+        `- resolution: ${width}x${height} | seed: ${seed}`,
+        ...(inlineError ? [`- (inline preview unavailable: ${inlineError})`] : []),
+        "",
+        `To post this image to the chat, call \`send_message\` with \`media: "${saved.relPath}"\`.`,
+      ];
+
+      return {
+        content: [
+          { type: "text" as const, text: lines.join("\n") },
+          ...(inline
+            ? [{ type: "image" as const, data: inline.buffer.toString("base64"), mimeType: inline.mimeType }]
+            : []),
+        ],
+        details: {
+          path: saved.relPath,
+          model: billed?.config.id ?? tierLabel,
+          width,
+          height,
+          seed,
+          mimeType: saved.mimeType,
+        },
+      };
+    },
+  };
+}
+
+function mergeNegative(base: string | undefined, extra: string | undefined, replace: boolean): string {
+  const b = (base ?? "").trim();
+  const e = (extra ?? "").trim();
+  if (replace) return e;
+  if (b && e) return `${b}, ${e}`;
+  return e || b;
+}
+
+async function runComfyJob(input: {
+  baseUrl: string;
+  apiKey: string;
+  template: Record<string, unknown>;
+  prompt: string;
+  negativePrompt: string;
+  width: number;
+  height: number;
+  seed: number;
+  refs: LoadedReferenceImage[];
+  pollIntervalMs: number;
+  timeoutMs: number;
+  dispatcher: ReturnType<typeof buildProxyDispatcher>;
+  signal: AbortSignal;
+  agentSignal?: AbortSignal;
+}): Promise<{ bytes: Buffer } | { httpError: ToolTextResult; status: number }> {
+  const authHeaders: Record<string, string> = input.apiKey
+    ? { authorization: `Bearer ${input.apiKey}` }
+    : {};
+
+  // 1. Upload any reference images into ComfyUI's input directory.
+  const uploadedNames: string[] = [];
+  for (const ref of input.refs) {
+    const form = new FormData();
+    form.append("image", new Blob([new Uint8Array(ref.buffer)], { type: ref.mimeType }), ref.filename);
+    form.append("overwrite", "true");
+    const upRes = await guardedFetch(`${input.baseUrl}/upload/image`, {
+      method: "POST",
+      signal: input.signal,
+      headers: authHeaders,
+      body: form,
+      dispatcher: input.dispatcher,
+    });
+    if (!upRes.ok) {
+      const snippet = await safeReadText(upRes);
+      return {
+        httpError: textError(`ComfyUI /upload/image HTTP ${upRes.status}${snippet ? ` (${snippet})` : ""}`),
+        status: upRes.status,
+      };
+    }
+    const upJson = (await upRes.json()) as { name?: string };
+    if (!upJson.name) {
+      throw new Error("ComfyUI /upload/image response omitted 'name'");
+    }
+    uploadedNames.push(upJson.name);
+  }
+
+  // 2. Substitute placeholders and submit the prompt graph.
+  const workflow = substituteComfyWorkflow(input.template, {
+    prompt: input.prompt,
+    negativePrompt: input.negativePrompt,
+    width: input.width,
+    height: input.height,
+    seed: input.seed,
+    images: uploadedNames,
+  });
+
+  const clientId = randomUUID();
+  const submitRes = await guardedFetch(`${input.baseUrl}/prompt`, {
+    method: "POST",
+    signal: input.signal,
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json",
+      ...authHeaders,
+    },
+    body: JSON.stringify({ prompt: workflow, client_id: clientId }),
+    dispatcher: input.dispatcher,
+  });
+  if (!submitRes.ok) {
+    const snippet = await safeReadText(submitRes);
+    return {
+      httpError: textError(`ComfyUI /prompt HTTP ${submitRes.status}${snippet ? ` (${snippet})` : ""}`),
+      status: submitRes.status,
+    };
+  }
+  const submitJson = (await submitRes.json()) as { prompt_id?: string; error?: unknown };
+  const promptId = submitJson.prompt_id;
+  if (!promptId) {
+    throw new Error(`ComfyUI /prompt returned no prompt_id (${JSON.stringify(submitJson).slice(0, 300)})`);
+  }
+
+  // 3. Poll /history/<prompt_id> until completed or aborted.
+  let outputImage: ComfyHistoryOutputImage | undefined;
+  try {
+    for (;;) {
+      if (input.signal.aborted) {
+        await bestEffortCancelComfy(input.baseUrl, authHeaders, promptId, input.dispatcher);
+        if (input.agentSignal?.aborted) throw abortError();
+        throw new Error(`ComfyUI job timed out after ${input.timeoutMs}ms`);
+      }
+
+      const histRes = await guardedFetch(
+        `${input.baseUrl}/history/${encodeURIComponent(promptId)}`,
+        {
+          method: "GET",
+          signal: input.signal,
+          headers: { accept: "application/json", ...authHeaders },
+          dispatcher: input.dispatcher,
+        },
+      );
+      if (!histRes.ok) {
+        const snippet = await safeReadText(histRes);
+        return {
+          httpError: textError(`ComfyUI /history HTTP ${histRes.status}${snippet ? ` (${snippet})` : ""}`),
+          status: histRes.status,
+        };
+      }
+      const histJson = (await histRes.json()) as Record<string, ComfyHistoryEntry>;
+      const entry = histJson[promptId];
+      if (entry) {
+        if (entry.status?.status_str === "error") {
+          throw new Error(
+            `ComfyUI execution error: ${JSON.stringify(entry.status.messages ?? []).slice(0, 400)}`,
+          );
+        }
+        outputImage = findFirstOutputImage(entry);
+        if (outputImage) break;
+        if (entry.status?.completed) {
+          throw new Error("ComfyUI job completed without producing any output images");
+        }
+      }
+
+      await sleepAbortable(input.pollIntervalMs, input.signal);
+    }
+  } catch (error) {
+    if ((error as { name?: string })?.name === "AbortError") {
+      await bestEffortCancelComfy(input.baseUrl, authHeaders, promptId, input.dispatcher);
+      if (input.agentSignal?.aborted) throw abortError();
+      throw new Error(`ComfyUI job timed out after ${input.timeoutMs}ms`);
+    }
+    throw error;
+  }
+
+  // 4. Fetch the generated image bytes from /view.
+  const qs = new URLSearchParams({
+    filename: outputImage.filename,
+    subfolder: outputImage.subfolder ?? "",
+    type: outputImage.type ?? "output",
+  });
+  const viewCtrl = new AbortController();
+  const onAbort = () => viewCtrl.abort();
+  if (input.signal.aborted) viewCtrl.abort();
+  else input.signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const viewRes = await guardedFetch(`${input.baseUrl}/view?${qs.toString()}`, {
+      method: "GET",
+      signal: viewCtrl.signal,
+      headers: authHeaders,
+      dispatcher: input.dispatcher,
+    });
+    if (!viewRes.ok) {
+      const snippet = await safeReadText(viewRes);
+      return {
+        httpError: textError(`ComfyUI /view HTTP ${viewRes.status}${snippet ? ` (${snippet})` : ""}`),
+        status: viewRes.status,
+      };
+    }
+    const bytes = await readBytesCapped(viewRes, viewCtrl);
+    return { bytes };
+  } finally {
+    input.signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function findFirstOutputImage(entry: ComfyHistoryEntry): ComfyHistoryOutputImage | undefined {
+  const outputs = entry.outputs;
+  if (!outputs) return undefined;
+  let tempFallback: ComfyHistoryOutputImage | undefined;
+  for (const nodeOut of Object.values(outputs)) {
+    for (const img of nodeOut?.images ?? []) {
+      if (!img?.filename) continue;
+      if ((img.type ?? "output") === "output") return img;
+      if (!tempFallback) tempFallback = img;
+    }
+  }
+  return tempFallback;
+}
+
+async function bestEffortCancelComfy(
+  baseUrl: string,
+  authHeaders: Record<string, string>,
+  promptId: string,
+  dispatcher: ReturnType<typeof buildProxyDispatcher>,
+): Promise<void> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 3000);
+  try {
+    await guardedFetch(`${baseUrl}/queue`, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "content-type": "application/json", ...authHeaders },
+      body: JSON.stringify({ delete: [promptId] }),
+      dispatcher,
+    }).catch(() => {});
+    await guardedFetch(`${baseUrl}/interrupt`, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: authHeaders,
+      dispatcher,
+    }).catch(() => {});
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(abortError());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}

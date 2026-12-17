@@ -75,6 +75,12 @@ export interface AgentModelOverrides {
   resolveImageGenRef(agentName: string | null, tier: "pro" | "flash"): string;
 
   /**
+   * Resolve the model reference for a named `[image_gen.tools.<name>]` entry
+   * (spec IMAGE-GEN-V2 §2.2): `agents.A.models.image_gen.tools[toolName]`, else `fallbackRef`.
+   */
+  resolveImageGenToolRef(agentName: string | null, toolName: string, fallbackRef: string): string;
+
+  /**
    * Resolve the model reference for an x_search tier (spec §4 x_search).
    *
    * `fast` = `agents.A.models.x_search.model`, else `x_search.model`.
@@ -155,7 +161,12 @@ export function buildAgentModelOverrides(config: AppConfig): AgentModelOverrides
       const agentTier = agentOverrides?.image_gen?.[tier];
       if (agentTier !== undefined) return agentTier;
       // Global image_gen.models[tier] — present (validated at startup via §7 check).
-      return config.image_gen!.models[tier];
+      return config.image_gen!.models![tier];
+    },
+
+    resolveImageGenToolRef(agentName, toolName, fallbackRef) {
+      const agentOverrides = agentName !== null ? agents[agentName]?.models : undefined;
+      return agentOverrides?.image_gen?.tools?.[toolName] ?? fallbackRef;
     },
 
     // ── x_search (§4 single-rung with deep→fast fall-through) ───────────────

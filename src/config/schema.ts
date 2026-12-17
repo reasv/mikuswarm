@@ -857,6 +857,10 @@ const ModelSchema = StrictObject({
     Type.Literal("openai-completions"),
     Type.Literal("openai-responses"),
     Type.Literal("google-generative-ai"),
+    // Image-only wire APIs (spec IMAGE-GEN-V2 §2.1): used only by `[image_gen.tools.*]`.
+    Type.Literal("openrouter-images"),
+    Type.Literal("novelai-image"),
+    Type.Literal("comfyui"),
     // A decision model (ARCHITECTURE.md §8h): typed answers over options the
     // caller defines, served by a System-One-shaped decisions endpoint. Never a
     // chat model: startup refuses it anywhere pi-ai would use it. `endpoint` is
@@ -1673,6 +1677,8 @@ const AgentModelsSchema = StrictObject({
     pro: Type.Optional(Type.String({ minLength: 1 })),
     /** Per-agent flash-tier image-gen model — shadows `image_gen.models.flash`. */
     flash: Type.Optional(Type.String({ minLength: 1 })),
+    /** Per-agent model overrides for named `[image_gen.tools.<name>]` entries (spec IMAGE-GEN-V2 §2.2). */
+    tools: Type.Optional(Type.Record(Type.String({ minLength: 1 }), Type.String({ minLength: 1 }))),
   })),
   /**
    * Per-agent x_search model overrides (spec PER-AGENT-MODEL-OVERRIDES §3/§4).
@@ -2310,11 +2316,55 @@ export type BrowserConfig = Static<typeof BrowserSchema>;
 // the tool appends `/v1beta/models/<id>:generateContent`), `id` (wire model),
 // `api_key`, `cost` (incl. the optional flat `per_image`), and any `fallback`
 // chain. `base_url`/`api_key`/`costs` are gone (moved onto the referenced models).
+const ImageGenToolConfigSchema = StrictObject({
+  enabled: Type.Optional(Type.Boolean()),
+  kind: Type.Union([
+    Type.Literal("openrouter-images"),
+    Type.Literal("novelai"),
+    Type.Literal("comfyui"),
+    Type.Literal("gemini"),
+  ]),
+  model: Type.String({ minLength: 1 }),
+  models: Type.Optional(Type.Record(Type.String({ minLength: 1 }), Type.String({ minLength: 1 }))),
+  default_model: Type.Optional(Type.String({ minLength: 1 })),
+  label: Type.Optional(Type.String({ minLength: 1 })),
+  description: Type.Optional(Type.String({ minLength: 1 })),
+  skill: Type.Optional(Type.String({ minLength: 1 })),
+  timeout_ms: Type.Optional(Type.Number({ minimum: 1000 })),
+  output_subdir: Type.Optional(Type.String()),
+  max_input_images: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
+  // OpenRouter-specific: "images" (POST /images, default) or "chat" (POST /chat/completions)
+  openrouter_mode: Type.Optional(Type.Union([Type.Literal("images"), Type.Literal("chat")])),
+  // NovelAI-specific knobs
+  params_version: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
+  default_steps: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+  default_scale: Type.Optional(Type.Number({ minimum: 1, maximum: 15 })),
+  default_sampler: Type.Optional(Type.String({ minLength: 1 })),
+  default_noise_schedule: Type.Optional(Type.String({ minLength: 1 })),
+  default_negative_prompt: Type.Optional(Type.String()),
+  uc_preset: Type.Optional(Type.Integer({ minimum: 0, maximum: 4 })),
+  quality_toggle: Type.Optional(Type.Boolean()),
+  // ComfyUI-specific knobs
+  workflow_file: Type.Optional(Type.String({ minLength: 1 })),
+  default_width: Type.Optional(Type.Integer({ minimum: 64, maximum: 4096 })),
+  default_height: Type.Optional(Type.Integer({ minimum: 64, maximum: 4096 })),
+  aspect_ratios: Type.Optional(
+    Type.Record(
+      Type.String({ minLength: 1 }),
+      Type.Tuple([Type.Integer({ minimum: 64, maximum: 4096 }), Type.Integer({ minimum: 64, maximum: 4096 })]),
+    ),
+  ),
+  poll_interval_ms: Type.Optional(Type.Integer({ minimum: 200, maximum: 30000 })),
+});
+
 const ImageGenSchema = StrictObject({
-  models: StrictObject({
-    pro: Type.String({ minLength: 1 }),
-    flash: Type.String({ minLength: 1 }),
-  }),
+  models: Type.Optional(
+    StrictObject({
+      pro: Type.String({ minLength: 1 }),
+      flash: Type.String({ minLength: 1 }),
+    }),
+  ),
+  tools: Type.Optional(Type.Record(Type.String({ minLength: 1 }), ImageGenToolConfigSchema)),
   timeout_ms: Type.Optional(Type.Number({ minimum: 1000 })),
   // Gemini emits the image as output tokens; this must be high or generation is
   // truncated before any image is produced (see src/tools/image-gen.ts).
@@ -2592,6 +2642,27 @@ const UserLimitConstraintSchema = StrictObject({
   window: LimitWindowSchema,
   models: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
   partition: Type.Optional(Type.String()),
+});
+
+const ImageGenUserLimitConstraintSchema = StrictObject({
+  tool: Type.Optional(Type.String({ minLength: 1 })),
+  tools: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  models: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  max_images: Type.Optional(Type.Integer({ minimum: 0 })),
+  max_usd: Type.Optional(Type.Number({ minimum: 0 })),
+  window: LimitWindowSchema,
+  partition: Type.Optional(Type.String()),
+});
+
+const ImageGenUserLimitRuleSchema = StrictObject({
+  agent: Type.Optional(UserLimitMatchSchema),
+  account: Type.Optional(UserLimitMatchSchema),
+  user: Type.Optional(UserLimitMatchSchema),
+  room: Type.Optional(UserLimitMatchSchema),
+  space: Type.Optional(UserLimitMatchSchema),
+  allowed_tools: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  rejection_message: Type.Optional(Type.String()),
+  limits: Type.Optional(Type.Array(ImageGenUserLimitConstraintSchema)),
 });
 
 const UserLimitRuleSchema = StrictObject({
@@ -3063,6 +3134,8 @@ export const AppConfigSchema = StrictObject({
   // the HUMAN-triggered agent loop only. Unset/empty = feature off (zero behavior
   // change). Ordered: precedence is authored order (CSS-style cascade, §8.1).
   user_limits: Type.Optional(Type.Array(UserLimitRuleSchema)),
+  // Per-user imagen budgets & tool access tiering (spec IMAGE-GEN-V2 §4).
+  image_gen_user_limits: Type.Optional(Type.Array(ImageGenUserLimitRuleSchema)),
   // Content-addressed attachment store (spec MULTI-AGENT-SUPPORT §11.5 / §13 Phase 5d).
   // Default-off: absent block (or enabled = false) → byte-identical behaviour, no probe,
   // no extra I/O. When enabled, the store must share a filesystem with every workspace
@@ -3131,3 +3204,7 @@ export type MediaHostConfig = Static<typeof MediaHostSchema>;
 export type VisibilityConfig = Static<typeof VisibilitySchema>;
 /** Cross-channel messaging config (spec CROSS-CHANNEL-MESSAGING §10). */
 export type MessagingConfig = NonNullable<AppConfig["messaging"]>;
+/** Single `[image_gen.tools.<name>]` entry (spec IMAGE-GEN-V2 §2.2). */
+export type ImageGenToolConfig = Static<typeof ImageGenToolConfigSchema>;
+/** Single `[[image_gen_user_limits]]` rule (spec IMAGE-GEN-V2 §4). */
+export type ImageGenUserLimitRuleConfig = Static<typeof ImageGenUserLimitRuleSchema>;

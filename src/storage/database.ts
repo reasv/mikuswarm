@@ -5245,6 +5245,21 @@ export class Storage {
   }
 
   /**
+   * Sum `images` across `usage_events` rows matching `filter` (spec IMAGE-GEN-V2 §4.2).
+   * Shares {@link usageCostClauses} so per-user / room / space / agent-prefix / tool /
+   * model windows align exactly with {@link sumUsageCost}.
+   */
+  sumUsageImages(filter: UsageCostFilter): number {
+    const { clauses, params } = this.usageCostClauses(filter);
+    return this.read((db) => {
+      const row = db
+        .prepare(`select coalesce(sum(coalesce(images, 0)), 0) as n from usage_events where ${clauses.join(" and ")}`)
+        .get(...params) as { n: number };
+      return Number.isFinite(row.n) ? row.n : 0;
+    });
+  }
+
+  /**
    * Earliest `ts` of a ledger row matching one rule's own-scope selector within
    * `[since, until)`, or `null` when none match (spec USAGE-COST-LIMITS §6.1).
    * Mirrors {@link sumUsageCost}'s selector/window filtering. Used OFF the hot path

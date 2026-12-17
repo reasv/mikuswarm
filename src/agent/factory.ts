@@ -189,6 +189,20 @@ export interface AgentFactoryOptions {
    */
   logger?: Logger;
   /**
+   * Optional hook invoked after `load_skill` (or the editor skill-activation
+   * wrapper) loads a skill mid-session, returning an extra text note appended to
+   * that tool result (e.g. live per-user image tool quotas, spec IMAGE-GEN-V2 §5).
+   */
+  formatSkillPostLoadNote?: (info: {
+    sessionId: string;
+    timelineKey: string;
+    userLimitCtx?: UserLimitContext;
+    skillName: string;
+    addedToolNames: string[];
+    alreadyLoaded: string[];
+    catalogToolNames: readonly string[];
+  }) => string | undefined;
+  /**
    * LLM request scheduler (spec CONCURRENCY-AND-RATE-LIMITING §5 / Design A).
    * When set, every session's stream fn acquires a slot in its model's
    * rate-limit group (priority from the session type) before issuing the HTTP
@@ -615,6 +629,20 @@ export interface ForkContextDeps {
   /** The session capture's `flushNow`. */
   flushTranscript: () => Promise<void>;
   logger?: Logger;
+  /**
+   * Optional hook invoked after `load_skill` (or the editor skill-activation
+   * wrapper) loads a skill mid-session, returning an extra text note appended to
+   * that tool result (e.g. live per-user image tool quotas, spec IMAGE-GEN-V2 §5).
+   */
+  formatSkillPostLoadNote?: (info: {
+    sessionId: string;
+    timelineKey: string;
+    userLimitCtx?: UserLimitContext;
+    skillName: string;
+    addedToolNames: string[];
+    alreadyLoaded: string[];
+    catalogToolNames: readonly string[];
+  }) => string | undefined;
 }
 
 /**
@@ -2086,6 +2114,20 @@ export class AgentSessionFactory {
     // Late-bound registry holder: the loading tools close over it, but the
     // registry itself wraps the WRAPPED catalog (which includes those tools).
     const dynRef: { registry?: DynamicToolRegistry } = {};
+    const postLoadNote = this.options.formatSkillPostLoadNote
+      ? (info: {
+          skillName: string;
+          addedToolNames: string[];
+          alreadyLoaded: string[];
+          catalogToolNames: readonly string[];
+        }) =>
+          this.options.formatSkillPostLoadNote!({
+            ...info,
+            sessionId: session.id,
+            timelineKey: session.timelineKey,
+            userLimitCtx: opts?.userLimit?.ctx,
+          })
+      : undefined;
     const sessionCatalog: AgentTool[] = dynamicEnabled
       ? [
           ...filteredTools.map((tool) =>
@@ -2095,6 +2137,7 @@ export class AgentSessionFactory {
                   getRegistry: () => dynRef.registry,
                   logger,
                   sessionId: session.id,
+                  formatPostLoadNote: postLoadNote,
                 })
               : tool,
           ),
@@ -2109,6 +2152,7 @@ export class AgentSessionFactory {
                   getRegistry: () => dynRef.registry,
                   logger,
                   sessionId: session.id,
+                  formatPostLoadNote: postLoadNote,
                 }),
               ]
             : []),
@@ -3687,6 +3731,10 @@ export function createModelFromConfig(model: ModelConfig, contextWindow?: number
   if (resolvedContextWindow === undefined) {
     throw new Error(`model "${model.id}" has no context_window`);
   }
+  const api = model.api ?? "anthropic-messages";
+  if (api === "openrouter-images" || api === "novelai-image" || api === "comfyui") {
+    throw new Error(`model "${model.id}" uses image-only api "${api}" and cannot serve chat sessions`);
+  }
   return {
     id: model.id,
     name: model.id,
@@ -3694,7 +3742,7 @@ export function createModelFromConfig(model: ModelConfig, contextWindow?: number
     // pi-ai's streamSimple dispatches on this via its api registry; the
     // provider string further selects the request dialect within the OAI
     // implementation (compat auto-detection, e.g. provider = "together").
-    api: model.api ?? "anthropic-messages",
+    api,
     provider: model.provider,
     baseUrl: model.endpoint,
     reasoning: model.reasoning ?? true,

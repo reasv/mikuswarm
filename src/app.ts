@@ -116,7 +116,7 @@ import {
   type LateInputPending,
   type RestartRequest,
 } from "./agent/late-input.js";
-import { compensationFor } from "./tools/side-effects.js";
+import { compensationFor, registerToolEffect } from "./tools/side-effects.js";
 import { buildAgentModelOverrides } from "./agent/agent-model-overrides.js";
 import { emptyUsageTotals } from "./agent/usage.js";
 import { SessionUsageTracker, type CostRates, type SessionUsageTotals } from "./agent/usage.js";
@@ -138,7 +138,6 @@ import {
   type SpawnCoReplyResult,
   createEditMessageTool,
   createEmojiListTool,
-  createImageGenTool,
   createListReactionsTool,
   createReadMessagesTool,
   createCrossChannelTools,
@@ -216,6 +215,11 @@ import { normalizeRefusalRules, validateRefusalRules } from "./refusals/rules.js
 import { SAME_MODEL_KEY } from "./checks/types.js";
 import type { SyntheticCallSpec } from "./agent/synthetic-calls.js";
 import { SauceNaoRateLimiter } from "./saucenao/rate-limiter.js";
+import {
+  prepareImageGenRegistry,
+  resolveImageToolCatalog,
+  buildSessionImageGenTools,
+} from "./tools/image-gen/index.js";
 import { setEgressGuardEnabled } from "./tools/ssrf.js";
 import { configureHttpLimiter } from "./tools/http-limiter.js";
 import type { CanonicalChatEvent, ChatProviderHost, IChatProvider, InboundChatEvent, OutboundTarget, SenderInfo, TriggerInfo } from "./types.js";
@@ -258,7 +262,7 @@ import { buildRecentDiaryContent } from "./context/diary-layer.js";
 import { ChannelVisibilityResolver, validateVisibilityChannels, type VisibilityConfig } from "./visibility/index.js";
 import { ProactiveScheduler } from "./proactive/index.js";
 import { parseTimelineKey, buildTimelineKey, timelineKindOf } from "./storage/timeline-key.js";
-import { BudgetEngine, collectZeroCostModelIds, collectKnownModelIds, normalizeLimits, makeAgentLoopChainClaimGate, makeToolBudgetGate, UserLimitEngine, normalizeUserLimits, type BudgetHooks, type SpendDescriptor, type AdmissionResult, type UserLimitContext, type UserLimitResolution, type ResolvedConstraint } from "./budget/index.js";
+import { BudgetEngine, collectZeroCostModelIds, collectKnownModelIds, normalizeLimits, makeAgentLoopChainClaimGate, makeToolBudgetGate, UserLimitEngine, normalizeUserLimits, ImageGenUserLimitEngine, normalizeImageGenUserLimits, type BudgetHooks, type SpendDescriptor, type AdmissionResult, type UserLimitContext, type UserLimitResolution, type ResolvedConstraint } from "./budget/index.js";
 import type { UsageEventInput } from "./storage/database.js";
 import { createRetrievalSubsystem, resolveRetrievalConfig, type RetrievalSubsystem } from "./retrieval/index.js";
 import {
@@ -417,6 +421,20 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
   // not at boot. Sweep the whole registry so EVERY `[models.*]` chain (incl.
   // unreferenced ones) is validated here too. Pure `resolveModelChain` calls.
   validateModelFallbackChains(config);
+  // Multi-backend image generation registry (spec IMAGE-GEN-V2): validate
+  // `[image_gen.tools.*]`, load ComfyUI workflow JSONs once, soft-disable
+  // auth-requiring tools with missing API keys, and register each active tool as
+  // repeatable for late-input side-effect classification.
+  const imageGenRegistry = prepareImageGenRegistry(config, {
+    configDir: process.env.MIKUSWARM_AGENT_CONFIG_DIR ?? "./config",
+    logger,
+  });
+  for (const name of imageGenRegistry.toolNames) {
+    if (name !== "image_generate") registerToolEffect(name, "repeatable");
+  }
+  const imageGenToolNameSet = new Set(imageGenRegistry.toolNames);
+  let imageGenUserLimitEngine: ImageGenUserLimitEngine | undefined;
+  const sessionImageLimitCtx = new Map<string, UserLimitContext>();
   // Decision models (ARCHITECTURE.md §8h): system-one models only in [decisions],
   // chains homogeneous, per-point models valid, routing tasks consistent.
   validateDecisionsConfig(config, {
@@ -1680,6 +1698,9 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
       if (m.image_gen) {
         if (m.image_gen.pro !== undefined) overrides["image_gen.pro"] = m.image_gen.pro;
         if (m.image_gen.flash !== undefined) overrides["image_gen.flash"] = m.image_gen.flash;
+        for (const [tk, tv] of Object.entries(m.image_gen.tools ?? {})) {
+          overrides[`image_gen.tools.${tk}`] = tv;
+        }
       }
       if (m.x_search) {
         if (m.x_search.model !== undefined) overrides["x_search.model"] = m.x_search.model;
@@ -2381,6 +2402,21 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
     requestRing: llmRequestRing,
     budget: budgetHooks,
     buildToolDefs: resolveToolDefs,
+    // Cache-safe live per-user image quota note appended when an image skill is
+    // loaded mid-session (spec IMAGE-GEN-V2 §5).
+    formatSkillPostLoadNote: ({ sessionId, timelineKey, userLimitCtx, skillName, addedToolNames, alreadyLoaded }) => {
+      if (!imageGenUserLimitEngine?.hasRules() || imageGenRegistry.toolNames.length === 0) return undefined;
+      const touchesImageTool =
+        skillName.startsWith("image-") ||
+        addedToolNames.some((n) => imageGenToolNameSet.has(n)) ||
+        alreadyLoaded.some((n) => imageGenToolNameSet.has(n));
+      if (!touchesImageTool) return undefined;
+      const ctx = userLimitCtx ?? sessionImageLimitCtx.get(sessionId);
+      const entry = resolveWorkspaceForTimeline(timelineKey);
+      const agentName = entry && entry.agentName !== "__legacy__" ? entry.agentName : null;
+      const catalog = resolveImageToolCatalog(imageGenRegistry, config, agentModelOverrides, agentName);
+      return imageGenUserLimitEngine.formatAvailabilityForUser(ctx, timelineKey, catalog);
+    },
     // Per-session workspace root resolver (spec MULTI-AGENT-SUPPORT §4.1/§4.3).
     // Returns the owning agent's resolved workspace root for a timeline key.
     resolveWorkspaceRoot: (timelineKey) => resolveWorkspaceForTimeline(timelineKey)?.workspaceRoot,
@@ -2463,6 +2499,7 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
     ]);
     const knownTools = new Set<string>([
       "image_generate",
+      ...imageGenRegistry.toolNames,
       "x_search",
       "exa_search", "exa_search_advanced", "exa_fetch", "exa_research",
     ]);
@@ -2638,6 +2675,27 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
       }
     }
 
+    // Per-user imagen budgets & tool access tiering (spec IMAGE-GEN-V2 §4).
+    if (config.image_gen_user_limits && config.image_gen_user_limits.length > 0) {
+      const normalizedImgUser = normalizeImageGenUserLimits(config.image_gen_user_limits, {
+        defaultTz: config.agent.timezone ?? "UTC",
+        isAgentsMode,
+        agentAccountPrefixes: agentAccountPrefixesMap,
+        knownAccountPrefixes,
+        knownImageTools: imageGenToolNameSet,
+      });
+      for (const warning of normalizedImgUser.warnings) {
+        logger.warn("image_gen_user_limit_config_warning", { warning });
+      }
+      imageGenUserLimitEngine = new ImageGenUserLimitEngine({
+        rules: normalizedImgUser.rules,
+        sumUsageCost: (filter) => storage.sumUsageCost(filter),
+        sumUsageImages: (filter) => storage.sumUsageImages(filter),
+        formatResetsAt: (ms) => formatResetsAt(ms),
+      });
+      logger.info("image_gen_user_limits_active", { rules: normalizedImgUser.rules.length });
+    }
+
     const recordUsageEvent = (event: UsageEventInput): void => {
       // In-memory increment first (synchronous, hot-path authoritative), then the
       // durable append (queued, best-effort — a ledger failure must never fail
@@ -2658,6 +2716,9 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
       //      most once per logical event — a double-fire is counted twice by every
       //      covering rule.
       engine.record(event);
+      if (imageGenUserLimitEngine && event.class === "tool" && event.toolName && imageGenToolNameSet.has(event.toolName)) {
+        imageGenUserLimitEngine.record(event);
+      }
       // Per-user partitioned counters (spec PER-USER-LIMITS §8.2): increment every
       // covering meter for the triggering session's FROZEN resolution. Fires for BOTH
       // the agent loop and its tool lane (§6) — the single fan-in is the one place
@@ -7402,8 +7463,56 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             statusHosts: fxTwitterConfig.statusHosts,
           })]
         : []),
-      ...(config.image_gen
-        ? [createImageGenTool({
+      ...(() => {
+        if (!config.image_gen || imageGenRegistry.toolNames.length === 0) return [];
+        const triggerUserId = inbound.trigger?.triggeredBy?.id ?? inbound.event.sender?.id;
+        const imgUserCtx: UserLimitContext | undefined =
+          userLimitResolutions.get(sessionId)?.ctx ??
+          (triggerUserId
+            ? {
+                userId: triggerUserId,
+                roomId: roomIdFromTimelineKey(inbound.timelineKey),
+              }
+            : undefined);
+        if (imgUserCtx) {
+          sessionImageLimitCtx.set(sessionId, imgUserCtx);
+          if (sessionImageLimitCtx.size > 512) {
+            const oldest = sessionImageLimitCtx.keys().next().value;
+            if (oldest !== undefined) sessionImageLimitCtx.delete(oldest);
+          }
+        }
+        const imgCatalog = resolveImageToolCatalog(
+          imageGenRegistry,
+          config,
+          agentModelOverrides,
+          sessionAgentName,
+        );
+        const checkUserLimit = imageGenUserLimitEngine
+          ? (toolName: string, logicalModelId: string) => {
+              const res = imageGenUserLimitEngine!.checkTool(
+                imgUserCtx,
+                inbound.timelineKey,
+                toolName,
+                logicalModelId,
+                imgCatalog,
+              );
+              if (res.allowed) return { allowed: true as const };
+              return {
+                allowed: false as const,
+                message: imageGenUserLimitEngine!.formatBlockedMessage(
+                  imgUserCtx,
+                  inbound.timelineKey,
+                  res,
+                ),
+              };
+            }
+          : undefined;
+        return buildSessionImageGenTools({
+          registry: imageGenRegistry,
+          config,
+          agentOverrides: agentModelOverrides,
+          agentName: sessionAgentName,
+          common: {
             workspaceRoot: sessionWsRoot,
             fetchClient,
             downloadSizeLimit,
@@ -7412,30 +7521,23 @@ export async function startMikuAgent(config: AppConfig, opts?: StartMikuAgentOpt
             httpProxyUrl: config.network?.http_proxy_url,
             logger: logger.child("image_gen"),
             scheduler: llmScheduler,
-            // Bound the scheduler-admission wait by the interactive budget (#14).
             maxWaitMs: config.recovery?.llm_request_max_wait_ms,
-            // Auxiliary usage ledger (spec AUXILIARY-USAGE-TRACKING §8.2): attribute
-            // each billable generation to this session and append one durable row.
-            // Separate lane — never touches agent_sessions.usage_* (§4).
             agentSessionId: sessionId,
             recordToolUsage,
-            // Period-budget gate (spec USAGE-COST-LIMITS §6.3).
-            checkBudget: makeToolBudgetCheck("image_generate", inbound.timelineKey, sessionType),
-            isModelAvailable: (logicalId) => budgetHooks.engine?.isModelAvailable(logicalId, { class: "tool", tool: "image_generate", sessionType, timelineKey: inbound.timelineKey }) ?? true,
-            // Unified registry (spec MODEL-FALLBACK §2.3): each tier resolves to a
-            // [models.*] chain (head + fallback members); pricing lives on the model.
-            // Per-agent ladder (spec PER-AGENT-MODEL-OVERRIDES Phase 3): the ref is
-            // resolved via the override ladder before building the chain. null agent →
-            // ladder returns the global ref → byte-identical to the pre-Phase-3 path.
-            // resolveModelChain cannot throw here: Phase 0 validateAgentConfig already
-            // validated every override ref, and the global refs were validated at startup.
-            chains: {
-              pro: resolveModelChain(agentModelOverrides.resolveImageGenRef(sessionAgentName, "pro"), config.models),
-              flash: resolveModelChain(agentModelOverrides.resolveImageGenRef(sessionAgentName, "flash"), config.models),
-            },
-            config: config.image_gen,
-          })]
-        : []),
+            checkUserLimit,
+          },
+          makeBudgetChecks: (toolName) => ({
+            checkBudget: makeToolBudgetCheck(toolName, inbound.timelineKey, sessionType),
+            isModelAvailable: (logicalId) =>
+              budgetHooks.engine?.isModelAvailable(logicalId, {
+                class: "tool",
+                tool: toolName,
+                sessionType,
+                timelineKey: inbound.timelineKey,
+              }) ?? true,
+          }),
+        });
+      })(),
       // find_source (spec SAUCENAO-SOURCE-LOOKUP): reverse-image search via
       // SauceNAO — image → source URL + artist (inverse of `danbooru`). Gated on
       // `sauceNaoEnabled` (saucenao.enabled AND a non-empty api_key — enabled
@@ -11657,9 +11759,14 @@ export function validateAgentConfig(config: AppConfig): void {
                 `table — add [image_gen] to config or remove the agent image_gen overrides`,
             );
           }
-          for (const [tierKey, modelRef] of Object.entries(overrides.image_gen)) {
-            if (modelRef === undefined) continue;
-            requireChain(modelRef, `[agents.${agentName}].models.image_gen.${tierKey}`);
+          if (overrides.image_gen.pro !== undefined) {
+            requireChain(overrides.image_gen.pro, `[agents.${agentName}].models.image_gen.pro`);
+          }
+          if (overrides.image_gen.flash !== undefined) {
+            requireChain(overrides.image_gen.flash, `[agents.${agentName}].models.image_gen.flash`);
+          }
+          for (const [toolKey, modelRef] of Object.entries(overrides.image_gen.tools ?? {})) {
+            requireChain(modelRef, `[agents.${agentName}].models.image_gen.tools.${toolKey}`);
           }
         }
 

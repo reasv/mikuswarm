@@ -1,0 +1,323 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { AppConfig, ImageGenToolConfig } from "../../config/index.js";
+import type { AgentModelOverrides } from "../../agent/agent-model-overrides.js";
+import { resolveModelChain, type ModelChainEntry } from "../../agent/model-fallback.js";
+import type { Logger } from "../../observability/logger.js";
+import type { ImageToolCatalogEntry } from "../../budget/image-gen-user-limits.js";
+import { createImageGenTool } from "../image-gen.js";
+import { createOpenRouterImageTool } from "./openrouter.js";
+import { createNovelAiImageTool } from "./novelai.js";
+import { createComfyUiImageTool } from "./comfyui.js";
+import type { ImageGenCommonContext } from "./shared.js";
+
+export { createOpenRouterImageTool, buildOpenRouterImagesBody, buildOpenRouterChatBody } from "./openrouter.js";
+export { createNovelAiImageTool, buildNovelAiPayload, decodeNovelAiResponseBytes } from "./novelai.js";
+export { createComfyUiImageTool, substituteComfyWorkflow, workflowAcceptsImages } from "./comfyui.js";
+export { extractFirstImageFromZip } from "./zip.js";
+export type { ImageGenCommonContext, ToolUsageRecord } from "./shared.js";
+
+export interface PreparedImageGenTool {
+  toolName: string;
+  config: ImageGenToolConfig;
+  /** Loaded ComfyUI workflow JSON template (only for kind = "comfyui"). */
+  comfyWorkflow?: Record<string, unknown>;
+}
+
+export interface PreparedImageGenRegistry {
+  /** Whether legacy `[image_gen.models]` (`pro`/`flash` → `image_generate`) is active. */
+  legacyEnabled: boolean;
+  /** Active `[image_gen.tools.*]` entries (enabled and with required credentials present). */
+  tools: PreparedImageGenTool[];
+  /** Every active image tool name (including `image_generate` if legacy is enabled). */
+  toolNames: string[];
+}
+
+const TOOL_NAME_RE = /^[a-z][a-z0-9_]*$/;
+
+function chainHasApiKey(chain: readonly ModelChainEntry[]): boolean {
+  return chain.some((m) => (m.config.api_key ?? "").trim().length > 0);
+}
+
+/**
+ * Validate `[image_gen]` at startup, load ComfyUI workflow JSON files once, and
+ * soft-disable auth-requiring tools whose model chain has no API key (mirroring
+ * `[saucenao]`). Throws on misconfigured model refs, bad tool names, or missing
+ * ComfyUI workflow files.
+ */
+export function prepareImageGenRegistry(
+  config: AppConfig,
+  opts: { configDir?: string; logger?: Logger } = {},
+): PreparedImageGenRegistry {
+  const imageGen = config.image_gen;
+  if (!imageGen) {
+    return { legacyEnabled: false, tools: [], toolNames: [] };
+  }
+
+  let legacyEnabled = false;
+  if (imageGen.models) {
+    const proChain = resolveModelChain(imageGen.models.pro, config.models);
+    const flashChain = resolveModelChain(imageGen.models.flash, config.models);
+    if (chainHasApiKey(proChain) || chainHasApiKey(flashChain)) {
+      legacyEnabled = true;
+    } else {
+      opts.logger?.warn("image_gen_tool_disabled_no_api_key", {
+        tool: "image_generate",
+        models: [imageGen.models.pro, imageGen.models.flash],
+      });
+    }
+  }
+
+  const tools: PreparedImageGenTool[] = [];
+  for (const [toolName, toolCfg] of Object.entries(imageGen.tools ?? {})) {
+    if (toolCfg.enabled === false) continue;
+    if (!TOOL_NAME_RE.test(toolName)) {
+      throw new Error(
+        `[image_gen.tools.${toolName}]: tool name must match ${TOOL_NAME_RE} (lowercase letters, digits, underscores).`,
+      );
+    }
+    if (toolName === "image_generate" && legacyEnabled) {
+      throw new Error(
+        `[image_gen.tools.image_generate] collides with legacy [image_gen.models]; remove [image_gen.models] or choose another name.`,
+      );
+    }
+
+    // Validate all referenced model chains.
+    const primaryChain = resolveModelChain(toolCfg.model, config.models);
+    const allChains: ModelChainEntry[][] = [primaryChain];
+    for (const ref of Object.values(toolCfg.models ?? {})) {
+      allChains.push(resolveModelChain(ref, config.models));
+    }
+
+    // Credential soft-disable for remote auth-requiring backends (comfyui is local/keyless).
+    if (toolCfg.kind !== "comfyui") {
+      const anyKey = allChains.some(chainHasApiKey);
+      if (!anyKey) {
+        opts.logger?.warn("image_gen_tool_disabled_no_api_key", {
+          tool: toolName,
+          kind: toolCfg.kind,
+          model: toolCfg.model,
+        });
+        continue;
+      }
+    }
+
+    let comfyWorkflow: Record<string, unknown> | undefined;
+    if (toolCfg.kind === "comfyui") {
+      if (!toolCfg.workflow_file) {
+        throw new Error(`[image_gen.tools.${toolName}]: kind="comfyui" requires workflow_file.`);
+      }
+      const resolvedPath = path.isAbsolute(toolCfg.workflow_file)
+        ? toolCfg.workflow_file
+        : path.resolve(opts.configDir ?? process.cwd(), toolCfg.workflow_file);
+      let rawText: string;
+      try {
+        rawText = fs.readFileSync(resolvedPath, "utf-8");
+      } catch (error) {
+        throw new Error(
+          `[image_gen.tools.${toolName}]: failed to read workflow_file "${resolvedPath}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch (error) {
+        throw new Error(
+          `[image_gen.tools.${toolName}]: workflow_file "${resolvedPath}" is not valid JSON: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(
+          `[image_gen.tools.${toolName}]: workflow_file "${resolvedPath}" must be a JSON object (ComfyUI API prompt graph).`,
+        );
+      }
+      comfyWorkflow = parsed as Record<string, unknown>;
+    }
+
+    tools.push({ toolName, config: toolCfg, comfyWorkflow });
+  }
+
+  const toolNames = [
+    ...(legacyEnabled ? ["image_generate"] : []),
+    ...tools.map((t) => t.toolName),
+  ];
+  return { legacyEnabled, tools, toolNames };
+}
+
+/** Resolve the catalog entries (toolName, primary logicalModelId, skill) for an agent. */
+export function resolveImageToolCatalog(
+  registry: PreparedImageGenRegistry,
+  config: AppConfig,
+  agentOverrides: AgentModelOverrides,
+  agentName: string | null,
+): ImageToolCatalogEntry[] {
+  const entries: ImageToolCatalogEntry[] = [];
+  if (registry.legacyEnabled && config.image_gen?.models) {
+    entries.push({
+      toolName: "image_generate",
+      logicalModelId: agentOverrides.resolveImageGenRef(agentName, "pro"),
+      skill: "image-gen",
+    });
+  }
+  for (const item of registry.tools) {
+    const modelRef = agentOverrides.resolveImageGenToolRef(agentName, item.toolName, item.config.model);
+    entries.push({
+      toolName: item.toolName,
+      logicalModelId: modelRef,
+      skill: item.config.skill,
+    });
+  }
+  return entries;
+}
+
+/** Construct all active `AgentTool` instances for one session. */
+export function buildSessionImageGenTools(input: {
+  registry: PreparedImageGenRegistry;
+  config: AppConfig;
+  agentOverrides: AgentModelOverrides;
+  agentName: string | null;
+  common: Omit<ImageGenCommonContext, "checkBudget" | "isModelAvailable">;
+  makeBudgetChecks: (toolName: string) => {
+    checkBudget: (logicalModelId: string) => string | undefined;
+    isModelAvailable: (logicalId: string) => boolean;
+  };
+}): AgentTool[] {
+  const out: AgentTool[] = [];
+  const globalCfg = input.config.image_gen;
+  if (!globalCfg) return out;
+
+  if (input.registry.legacyEnabled && globalCfg.models) {
+    const checks = input.makeBudgetChecks("image_generate");
+    out.push(
+      createImageGenTool({
+        ...input.common,
+        ...checks,
+        chains: {
+          pro: resolveModelChain(
+            input.agentOverrides.resolveImageGenRef(input.agentName, "pro"),
+            input.config.models,
+          ),
+          flash: resolveModelChain(
+            input.agentOverrides.resolveImageGenRef(input.agentName, "flash"),
+            input.config.models,
+          ),
+        },
+        config: globalCfg,
+      }),
+    );
+  }
+
+  for (const item of input.registry.tools) {
+    const tc = item.config;
+    const checks = input.makeBudgetChecks(item.toolName);
+    const primaryRef = input.agentOverrides.resolveImageGenToolRef(
+      input.agentName,
+      item.toolName,
+      tc.model,
+    );
+
+    const chains: Record<string, ModelChainEntry[]> = {};
+    let defaultAlias = "default";
+    if (tc.models && Object.keys(tc.models).length > 0) {
+      for (const [alias, ref] of Object.entries(tc.models)) {
+        chains[alias] = resolveModelChain(ref, input.config.models);
+      }
+      defaultAlias =
+        tc.default_model && chains[tc.default_model]
+          ? tc.default_model
+          : Object.keys(chains)[0]!;
+      // If an agent override changed the primary model, apply it to the default alias.
+      if (primaryRef !== tc.model) {
+        chains[defaultAlias] = resolveModelChain(primaryRef, input.config.models);
+      }
+    } else {
+      chains.default = resolveModelChain(primaryRef, input.config.models);
+    }
+
+    const common: ImageGenCommonContext = {
+      ...input.common,
+      ...checks,
+    };
+
+    if (tc.kind === "openrouter-images") {
+      out.push(
+        createOpenRouterImageTool(common, {
+          toolName: item.toolName,
+          label: tc.label,
+          description: tc.description,
+          chains,
+          defaultAlias,
+          timeoutMs: tc.timeout_ms ?? globalCfg.timeout_ms,
+          outputSubdir: tc.output_subdir ?? globalCfg.output_subdir,
+          maxInputImages: tc.max_input_images,
+          openrouterMode: tc.openrouter_mode,
+        }),
+      );
+    } else if (tc.kind === "novelai") {
+      out.push(
+        createNovelAiImageTool(common, {
+          toolName: item.toolName,
+          label: tc.label,
+          description: tc.description,
+          chains,
+          defaultAlias,
+          timeoutMs: tc.timeout_ms ?? globalCfg.timeout_ms,
+          outputSubdir: tc.output_subdir ?? globalCfg.output_subdir,
+          paramsVersion: tc.params_version,
+          defaultSteps: tc.default_steps,
+          defaultScale: tc.default_scale,
+          defaultSampler: tc.default_sampler,
+          defaultNoiseSchedule: tc.default_noise_schedule,
+          defaultNegativePrompt: tc.default_negative_prompt,
+          ucPreset: tc.uc_preset,
+          qualityToggle: tc.quality_toggle,
+        }),
+      );
+    } else if (tc.kind === "comfyui") {
+      out.push(
+        createComfyUiImageTool(common, {
+          toolName: item.toolName,
+          label: tc.label,
+          description: tc.description,
+          chains,
+          defaultAlias,
+          workflowTemplate: item.comfyWorkflow!,
+          defaultWidth: tc.default_width,
+          defaultHeight: tc.default_height,
+          aspectRatios: tc.aspect_ratios as Record<string, [number, number]> | undefined,
+          defaultNegativePrompt: tc.default_negative_prompt,
+          pollIntervalMs: tc.poll_interval_ms,
+          timeoutMs: tc.timeout_ms ?? globalCfg.timeout_ms,
+          outputSubdir: tc.output_subdir ?? globalCfg.output_subdir,
+          maxInputImages: tc.max_input_images,
+        }),
+      );
+    } else if (tc.kind === "gemini") {
+      const primaryChain = chains[defaultAlias]!;
+      out.push(
+        createImageGenTool({
+          ...common,
+          toolName: item.toolName,
+          label: tc.label,
+          description: tc.description,
+          chains: {
+            pro: chains.pro ?? primaryChain,
+            flash: chains.flash ?? primaryChain,
+          },
+          config: {
+            timeout_ms: tc.timeout_ms ?? globalCfg.timeout_ms,
+            max_output_tokens: globalCfg.max_output_tokens,
+            output_subdir: tc.output_subdir ?? globalCfg.output_subdir,
+          },
+        }),
+      );
+    }
+  }
+
+  return out;
+}

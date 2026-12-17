@@ -49,6 +49,17 @@ export interface LoadSkillContext {
    * Absent = every condition true.
    */
   conditions?: PromptConditions;
+  /**
+   * Optional hook to append live per-session context (e.g. per-user image tool
+   * quota availability, spec IMAGE-GEN-V2 §5) after a skill is loaded. Runs
+   * mid-session inside the tool result so it never mutates the cached prefix.
+   */
+  formatPostLoadNote?: (info: {
+    skillName: string;
+    addedToolNames: string[];
+    alreadyLoaded: string[];
+    catalogToolNames: readonly string[];
+  }) => string | undefined;
 }
 
 export function createLoadSkillTool(context: LoadSkillContext): AgentTool {
@@ -142,6 +153,15 @@ export function createLoadSkillTool(context: LoadSkillContext): AgentTool {
       }
       if (patterns.length === 0) {
         parts.push("This skill declares no tools (instructions only).");
+      }
+      const postNote = context.formatPostLoadNote?.({
+        skillName: name,
+        addedToolNames: addedNames,
+        alreadyLoaded,
+        catalogToolNames: registry.catalogNames(),
+      });
+      if (postNote) {
+        parts.push(postNote);
       }
 
       return {

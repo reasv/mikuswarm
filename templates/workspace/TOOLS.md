@@ -74,11 +74,13 @@ something is gone. Entries marked with a skill live behind it; load it first.
 
 `write_memory`: view or edit today's daily memory file (`memory/YYYY-MM-DD.md`). Auto-creates with a date header. Supports `view`, `str_replace`, and `insert`.
 
-## Media
+## Media & Image Generation
 
 Images attached to the trigger message are already visible to you as image
 blocks (`image_block="true"`). For everything else — other files or URLs,
 older images, YouTube — load the media skill.<!-- if avatars --> Profile pictures (pfp/avatar): load the avatars skill.<!-- end -->
+
+To **draw, generate, or edit** an original image, load the matching image skill from `<available_skills>` (each model has its own prompt conventions, and loading any image skill reports this user's live remaining quotas across available image tools). Searching for *existing* art is `danbooru`, not image generation.
 
 ## Context Format
 
