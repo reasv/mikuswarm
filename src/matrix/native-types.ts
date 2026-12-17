@@ -111,6 +111,7 @@ export type MatrixSendResult = {
 export type MatrixTypingRequest = {
   roomId: string;
   typing: boolean;
+  timeoutMs?: number;
 };
 
 export type MatrixResolveTargetRequest = {

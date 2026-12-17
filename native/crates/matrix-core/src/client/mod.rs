@@ -14,6 +14,9 @@ use matrix_sdk::{
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     room::{edit::EditedContent, IncludeRelations, MessagesOptions, ParentSpace, RelationsOptions},
     ruma::{
+        api::client::typing::create_typing_event::v3::{
+            Request as CreateTypingRequest, Typing as MatrixTypingState,
+        },
         api::Direction,
         events::room::message::{
             OriginalSyncRoomMessageEvent, RoomMessageEventContent,
@@ -1426,13 +1429,47 @@ pub(crate) async fn upload_media_internal(
     })
 }
 
+const DEFAULT_TYPING_TIMEOUT_MS: u64 = 30_000;
+const MIN_TYPING_TIMEOUT_MS: u64 = 4_000;
+const MAX_TYPING_TIMEOUT_MS: u64 = 120_000;
+
 pub(crate) async fn set_typing_internal(
     client: &Client,
     room_id: &str,
     typing: bool,
+    timeout_ms: Option<u64>,
 ) -> MatrixResult<()> {
-    let (room, _) = resolve_room_for_send(client, room_id).await?;
-    room.typing_notice(typing).await?;
+    // Fast-path already-joined `!roomId` targets without hitting account data
+    // (`is_direct`) on every typing call; fall back to `resolve_room_for_send`
+    // for aliases, user targets, or rooms not yet in cache.
+    let room = if let Ok(parsed) = RoomId::parse(room_id.trim()) {
+        match client.get_room(&parsed) {
+            Some(room) if room.state() == RoomState::Joined => room,
+            _ => resolve_room_for_send(client, room_id).await?.0,
+        }
+    } else {
+        resolve_room_for_send(client, room_id).await?.0
+    };
+
+    // Send the Client-Server typing request directly rather than calling
+    // `room.typing_notice()`, which hardcodes a 4s server-side timeout and a
+    // 3s client-side resend gate — leaving a <1s refresh window that races
+    // with WAN latency, interval drift, and homeserver sweep timers.
+    let state = if typing {
+        let ms = timeout_ms
+            .unwrap_or(DEFAULT_TYPING_TIMEOUT_MS)
+            .clamp(MIN_TYPING_TIMEOUT_MS, MAX_TYPING_TIMEOUT_MS);
+        MatrixTypingState::Yes(Duration::from_millis(ms))
+    } else {
+        MatrixTypingState::No
+    };
+
+    let request = CreateTypingRequest::new(
+        room.own_user_id().to_owned(),
+        room.room_id().to_owned(),
+        state,
+    );
+    client.send(request).await?;
     Ok(())
 }
 

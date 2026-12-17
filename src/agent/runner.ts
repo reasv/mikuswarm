@@ -156,19 +156,12 @@ export type RedoOutcome =
   | { action: "give_up"; noReply: boolean }
   | { action: "park"; message: string };
 
-// matrix-sdk sends typing notices to the homeserver with a fixed 4s server-side
-// expiry (`TYPING_NOTICE_TIMEOUT`), and internally dedups repeated calls,
-// only actually re-sending once ≥3s have elapsed since the last send
-// (`TYPING_NOTICE_RESEND_TIMEOUT`). That leaves a narrow (3s, 4s) window in
-// which a refresh must land to keep the indicator continuous. A keepalive equal
-// to the 4s expiry systematically lands the refresh *after* the server already
-// dropped the indicator (interval drift + NAPI/network latency push it past 4s),
-// producing the "typing flickers on and off / barely shows" symptom. Poll well
-// inside the window so matrix-sdk's own resend fires as soon as its 3s gate opens
-// (~3s elapsed), comfortably before the 4s server expiry. The sub-window calls
-// are cheap: matrix-sdk dedups them, so only ~one real request per ~3.5s hits the
-// wire regardless of how often we poll.
-const TYPING_KEEPALIVE_MS = 1_000;
+// Each typing-capable provider (Matrix, Discord, IRC) owns its own refresh
+// chain tuned to that protocol's server-side expiry and dedups repeat
+// `setTyping(true)` calls while a chain is live. This runner-level heartbeat
+// exists to revive a provider's refresh chain if a transient network error
+// caused it to deregister.
+const TYPING_KEEPALIVE_MS = 5_000;
 
 export class SessionRunner {
   /** The redo handler and ending hook in use; a redo from scratch replaces them. */

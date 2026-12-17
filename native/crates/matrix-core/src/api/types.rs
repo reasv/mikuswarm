@@ -322,6 +322,7 @@ pub struct MatrixSendResult {
 pub struct MatrixTypingRequest {
     pub room_id: String,
     pub typing: bool,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

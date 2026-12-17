@@ -595,7 +595,7 @@ impl MatrixCoreClient {
             }
             inner.client().map_err(to_napi_error)?
         };
-        set_typing_internal(&client, &request.room_id, request.typing)
+        set_typing_internal(&client, &request.room_id, request.typing, request.timeout_ms)
             .await
             .map_err(to_napi_error)
     }

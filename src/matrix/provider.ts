@@ -40,6 +40,25 @@ import { parseTimelineKey } from "../storage/timeline-key.js";
  */
 const TRIGGER_HOLD_MAX_MULTIPLIER = 4;
 
+/**
+ * Server-side typing timeout sent to the Matrix homeserver (Matrix spec /
+ * Element standard; Synapse clamps at 120s). Kept generous so WAN latency,
+ * interval drift, and Synapse's 5s timeout-sweep wheel never cause premature
+ * server-side expiry.
+ */
+export const MATRIX_TYPING_TIMEOUT_MS = 30_000;
+
+/**
+ * How often `MatrixProvider` refreshes an active typing notice (15s safety
+ * margin before the 30s server-side expiry).
+ */
+export const MATRIX_TYPING_REFRESH_MS = 15_000;
+
+interface TypingChain {
+  timer?: NodeJS.Timeout;
+  inFlight?: Promise<void>;
+}
+
 interface AccountRuntime {
   accountId: string;
   client: MatrixNativeClient;
@@ -83,6 +102,14 @@ export class MatrixProvider implements IChatProvider {
 
   private readonly accounts = new Map<string, AccountRuntime>();
   private readonly pendingTriggers = new Map<string, PendingTrigger>();
+  /**
+   * Live typing-refresh chains keyed by `<accountId>:<roomId>`. An entry exists
+   * from the moment `setTyping(true)` accepts the request (including while the
+   * initial PUT is in flight), and its object identity doubles as its
+   * cancellation token so `setTyping(false)` / `stop()` can never be outrun by
+   * a pending send rescheduling another refresh.
+   */
+  private readonly typingChains = new Map<string, TypingChain>();
   private host?: ChatProviderHost;
   private stopped = false;
   private readonly activePolls = new Set<Promise<void>>();
@@ -139,6 +166,10 @@ export class MatrixProvider implements IChatProvider {
       clearTimeout(pending.timer);
     }
     this.pendingTriggers.clear();
+    for (const chain of this.typingChains.values()) {
+      if (chain.timer) clearTimeout(chain.timer);
+    }
+    this.typingChains.clear();
     for (const account of this.accounts.values()) {
       if (account.pollTimer) clearTimeout(account.pollTimer);
     }
@@ -232,8 +263,61 @@ export class MatrixProvider implements IChatProvider {
 
   async setTyping(target: OutboundTarget, typing: boolean): Promise<void> {
     const account = this.resolveAccount(target);
-    if (!target.roomId) throw new Error("Matrix typing target requires roomId");
-    await account.client.setTyping({ roomId: target.roomId, typing });
+    const roomId = target.roomId;
+    if (!roomId) throw new Error("Matrix typing target requires roomId");
+
+    const chainKey = `${account.accountId}:${roomId}`;
+    const existing = this.typingChains.get(chainKey);
+
+    if (!typing) {
+      if (existing) {
+        if (existing.timer) clearTimeout(existing.timer);
+        this.typingChains.delete(chainKey);
+        // Wait for any in-flight `typing: true` PUT to settle so `typing: false`
+        // cannot race ahead of it on the wire.
+        if (existing.inFlight) {
+          await existing.inFlight.catch(() => undefined);
+        }
+      }
+      // If a newer `setTyping(true)` started while we awaited, do not clobber it.
+      if (this.stopped || this.typingChains.has(chainKey)) return;
+      await account.client.setTyping({ roomId, typing: false });
+      return;
+    }
+
+    if (this.stopped || existing) return;
+
+    const chain: TypingChain = {};
+    this.typingChains.set(chainKey, chain);
+
+    const sendTyping = async (): Promise<void> => {
+      if (this.stopped || this.typingChains.get(chainKey) !== chain) return;
+      const req = account.client.setTyping({
+        roomId,
+        typing: true,
+        timeoutMs: MATRIX_TYPING_TIMEOUT_MS,
+      });
+      chain.inFlight = req;
+      try {
+        await req;
+        if (this.stopped || this.typingChains.get(chainKey) !== chain) return;
+        const timer = setTimeout(() => {
+          void sendTyping();
+        }, MATRIX_TYPING_REFRESH_MS);
+        timer.unref?.();
+        chain.timer = timer;
+      } catch {
+        // Non-fatal — typing failure must not disrupt the session; the runner's
+        // keepalive revives the chain on its next tick.
+        if (this.typingChains.get(chainKey) === chain) {
+          this.typingChains.delete(chainKey);
+        }
+      } finally {
+        if (chain.inFlight === req) chain.inFlight = undefined;
+      }
+    };
+
+    await sendTyping();
   }
 
   /**

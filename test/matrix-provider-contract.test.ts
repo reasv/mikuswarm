@@ -9,8 +9,9 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { MatrixProvider } from "../src/matrix/provider.js";
-import type { IChatProvider, InboundChatEvent } from "../src/types.js";
+import { MATRIX_TYPING_TIMEOUT_MS, MatrixProvider } from "../src/matrix/provider.js";
+import type { IChatProvider, InboundChatEvent, OutboundTarget } from "../src/types.js";
+import type { MatrixTypingRequest } from "../src/matrix/native-types.js";
 import type { AppConfig } from "../src/config/index.js";
 
 // ── Type-level check ─────────────────────────────────────────────────────────
@@ -196,4 +197,168 @@ test("a reaction add on the native stream is never a deletion", async () => {
   };
   await (p as unknown as { poll(a: object): Promise<void> }).poll(account);
   assert.equal(events.length, 0);
+});
+
+// ── setTyping: refresh-chain lifecycle (timeout, dedup, stop-race, revival) ──
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function makeTypingProvider(opts: {
+  sendGate?: () => Promise<void> | undefined;
+  onCall?: (req: MatrixTypingRequest) => void;
+  failTrues?: number;
+} = {}) {
+  const provider = makeProvider({ enabled: false, trigger_hold_ms: 0 });
+  const calls: MatrixTypingRequest[] = [];
+  let failTrues = opts.failTrues ?? 0;
+  const client = {
+    setTyping: async (req: MatrixTypingRequest) => {
+      calls.push(req);
+      opts.onCall?.(req);
+      if (req.typing) {
+        await opts.sendGate?.();
+        if (failTrues > 0) {
+          failTrues -= 1;
+          throw new Error("transient network error");
+        }
+      }
+    },
+    stop: () => {},
+  };
+  (provider as unknown as { accounts: Map<string, unknown> }).accounts.set("main", {
+    accountId: "main",
+    client,
+    selfUserId: "@bot:example.org",
+    attachmentDir: "/tmp",
+  });
+  const chains = (
+    provider as unknown as { typingChains: Map<string, { timer?: NodeJS.Timeout; inFlight?: Promise<void> }> }
+  ).typingChains;
+  return { provider, chains, calls };
+}
+
+const typingTarget: OutboundTarget = {
+  provider: "matrix",
+  timelineKey: "matrix:main:room:!room:example.org",
+  accountId: "main",
+  roomId: "!room:example.org",
+};
+
+test("MatrixProvider.setTyping sends 30s timeout, dedups keepalive repeats, and clears on false", async () => {
+  const { provider, chains, calls } = makeTypingProvider();
+
+  await provider.setTyping(typingTarget, true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {
+    roomId: "!room:example.org",
+    typing: true,
+    timeoutMs: MATRIX_TYPING_TIMEOUT_MS,
+  });
+  assert.equal(chains.size, 1);
+  assert.ok(chains.get("main:!room:example.org")?.timer, "refresh timer must be scheduled");
+
+  await provider.setTyping(typingTarget, true);
+  await provider.setTyping(typingTarget, true);
+  assert.equal(calls.length, 1, "keepalive repeats while chain is live must be no-ops");
+
+  await provider.setTyping(typingTarget, false);
+  assert.equal(chains.size, 0);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], { roomId: "!room:example.org", typing: false });
+});
+
+test("MatrixProvider.setTyping(false) during an in-flight send waits for it before sending false and cancels refresh", async () => {
+  const gate = deferred();
+  const started = deferred();
+  const order: string[] = [];
+  const { provider, chains, calls } = makeTypingProvider({
+    sendGate: () => gate.promise,
+    onCall: (req) => {
+      order.push(req.typing ? "true:start" : "false:start");
+      if (req.typing) started.resolve();
+    },
+  });
+
+  const startPromise = provider.setTyping(typingTarget, true);
+  await started.promise;
+  assert.equal(chains.size, 1);
+
+  const stopPromise = provider.setTyping(typingTarget, false);
+  // Stop removes the chain synchronously but must not send `typing: false`
+  // until the in-flight `typing: true` settles.
+  assert.equal(chains.size, 0);
+  assert.deepEqual(order, ["true:start"]);
+
+  gate.resolve();
+  await Promise.all([startPromise, stopPromise]);
+
+  assert.deepEqual(order, ["true:start", "false:start"]);
+  assert.equal(chains.size, 0, "resolved in-flight send must not schedule another refresh");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]!.typing, false);
+});
+
+test("MatrixProvider.setTyping(false) does not clobber a newer setTyping(true) started while awaiting in-flight", async () => {
+  const firstGate = deferred();
+  const firstStarted = deferred();
+  let trueCalls = 0;
+  const { provider, chains, calls } = makeTypingProvider({
+    sendGate: () => (trueCalls === 1 ? firstGate.promise : undefined),
+    onCall: (req) => {
+      if (req.typing) {
+        trueCalls += 1;
+        if (trueCalls === 1) firstStarted.resolve();
+      }
+    },
+  });
+
+  const firstStart = provider.setTyping(typingTarget, true);
+  await firstStarted.promise;
+
+  // First session stops while its PUT is in flight; second session starts immediately.
+  const firstStop = provider.setTyping(typingTarget, false);
+  await provider.setTyping(typingTarget, true);
+  assert.equal(chains.size, 1);
+
+  firstGate.resolve();
+  await Promise.all([firstStart, firstStop]);
+
+  assert.equal(chains.size, 1, "second session's chain must stay alive");
+  assert.equal(
+    calls.filter((c) => !c.typing).length,
+    0,
+    "stale stop must not emit typing:false after a newer chain started",
+  );
+
+  await provider.setTyping(typingTarget, false);
+  assert.equal(chains.size, 0);
+});
+
+test("MatrixProvider.setTyping deregisters on transient failure and revives on next keepalive tick", async () => {
+  const { provider, chains, calls } = makeTypingProvider({ failTrues: 1 });
+
+  await provider.setTyping(typingTarget, true);
+  assert.equal(calls.length, 1);
+  assert.equal(chains.size, 0, "failed send must deregister chain");
+
+  await provider.setTyping(typingTarget, true);
+  assert.equal(calls.length, 2);
+  assert.equal(chains.size, 1, "next keepalive tick must revive chain");
+
+  await provider.setTyping(typingTarget, false);
+  assert.equal(chains.size, 0);
+});
+
+test("MatrixProvider.stop() cancels active typing chains", async () => {
+  const { provider, chains } = makeTypingProvider();
+  await provider.setTyping(typingTarget, true);
+  assert.equal(chains.size, 1);
+  await provider.stop();
+  assert.equal(chains.size, 0);
 });
