@@ -125,16 +125,16 @@ Edit (`character_card_edit`):
 
 ## Sourcing the Card Image
 
-Every card needs cover art (`imagePath`/`imageUrl` on create, or `replace_image` on edit). How you get one depends on which image tools your deployment has:
+Every card needs cover art (`imagePath`/`imageUrl` on create, or `replace_image` on edit). How you get one depends on which image skills are listed in `<available_skills>` on your deployment:
 
-- **`image_generate` (nano banana)** — generate a bespoke cover from a prompt. The most flexible and reliable option when available: describe the exact character, pose, and vibe and get art made to order, great when nothing existing matches. **SFW only**, though — its safety classifier refuses NSFW, so for an explicit character render a tasteful, suggestive-at-most cover instead (a clothed portrait, an evocative pose, mood over nudity). See the `image-gen` skill for prompt craft.
+- **Image generation / editing skills** (e.g. `image-anima`, `image-novelai`, `image-edit`, or `image-gen` — whichever are listed in `<available_skills>`) — generate a bespoke cover from a prompt or edit a user-provided image. Load the matching skill first to get that model's exact prompt conventions, capabilities/content rules, and the user's live remaining quotas.
 - **`danbooru`** — search existing anime art when the character is a known series character, or when a real illustration fits better than a generated one. Download the asset, then pass its workspace path as `imagePath`. Read the `danbooru` skill for the search → preview → download flow. (Available only when the Danbooru feature is enabled.)
-- **`x_search`** — another way to *find* existing art, this time on X. Art surfaced here can be SFW or NSFW, so it's an option when generation won't do. Download the media, then use that path. (Available only when X search is configured.)
-- **A provided image** — if the user posted or linked an image to base the card on, use that file directly.
+- **`x_search`** — another way to *find* existing art (SFW or NSFW) on X. Download the media, then use that path. (Available only when X search is configured.)
+- **A provided image** — if the user posted or linked an image to base the card on, use that file directly (or edit it with an available image-editing skill if requested).
 
-Whichever you use, lean on its own skill — the `image-gen` skill for generation/prompt craft, the `danbooru` skill for the search-and-download flow — rather than working from memory.
+Whichever you use, lean on its own skill — load the chosen image skill for generation/editing and prompt craft, or `danbooru` for the search-and-download flow — rather than working from memory.
 
-Default to `image_generate` for original or made-up characters where you want full control; reach for `danbooru` or `x_search` when a specific *existing* image is the point. If a user's image request can't be honored SFW with nano banana, an existing image from `danbooru`/`x_search` may fit — otherwise say so plainly rather than fighting the classifier.
+Default to an enabled image-generation skill for original or made-up characters where you want full control; reach for `danbooru` or `x_search` when a specific *existing* image is the point.
 
 ## Context Safety Rules
 
