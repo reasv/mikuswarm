@@ -7,6 +7,7 @@ export {
   jsonTokens,
   unwrapEnvelope,
   type BilledAttempt,
+  type DecisionImageMemberLimits,
   type DecisionRequest,
   type DecisionRequestImages,
   type DecisionResult,

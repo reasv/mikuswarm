@@ -812,6 +812,14 @@ const DecisionFitsSchema = StrictObject({
   max_images: Type.Optional(Type.Integer({ minimum: 1 })),
   // Largest JPEG-encoded image (bytes) the member accepts. Unset = unlimited.
   max_image_bytes: Type.Optional(Type.Integer({ minimum: 1024 })),
+  // Smallest pixel dimension (both width and height) the member accepts. When
+  // an image is narrower or shorter, it is letterbox-padded up to this size
+  // for this member (without stretching). Unset = no minimum.
+  min_image_side: Type.Optional(Type.Integer({ minimum: 1 })),
+  // Largest pixel dimension (both width and height) the member accepts. When
+  // an image exceeds this on either axis, it is downscaled inside a
+  // `max_image_side × max_image_side` box for this member. Unset = no side cap.
+  max_image_side: Type.Optional(Type.Integer({ minimum: 1 })),
   // Image transport: "state_parts" (default; labelled image_url parts after the
   // state) or "images_field" (a top-level `images` array, the native Cloudflare shape).
   images: Type.Optional(Type.Union([Type.Literal("state_parts"), Type.Literal("images_field")])),

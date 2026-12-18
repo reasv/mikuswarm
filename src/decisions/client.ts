@@ -85,10 +85,16 @@ export interface DecisionRequest {
   images?: DecisionRequestImages;
 }
 
+export interface DecisionImageMemberLimits {
+  maxBytes?: number;
+  minSide?: number;
+  maxSide?: number;
+}
+
 export interface DecisionRequestImages {
   list: readonly DecisionImage[];
-  /** Re-condition one image under a smaller byte cap (undefined = drop it). */
-  reload?: (image: DecisionImage, maxBytes: number) => Promise<LoadedDecisionImage | undefined>;
+  /** Re-condition one image under a member's byte or pixel-dimension limits (undefined = drop it). */
+  reload?: (image: DecisionImage, limits: DecisionImageMemberLimits) => Promise<LoadedDecisionImage | undefined>;
 }
 
 export interface SentAttempt {
@@ -541,21 +547,52 @@ export class DecisionClient {
 
 /**
  * The images one member is sent: at most its `decision.max_images`, newest
- * first; an image over its `decision.max_image_bytes` is re-conditioned under
- * that cap (or dropped when that fails).
+ * first; an image outside its `decision.max_image_bytes`, `min_image_side`,
+ * or `max_image_side` is re-conditioned under those limits (or dropped when
+ * that fails).
  */
 async function imagesForMember(config: ModelConfig, request: DecisionRequestImages): Promise<DecisionImage[]> {
   const maxImages = config.decision?.max_images ?? Number.POSITIVE_INFINITY;
-  const maxBytes = config.decision?.max_image_bytes ?? Number.POSITIVE_INFINITY;
+  const maxBytes = config.decision?.max_image_bytes;
+  const minSide = config.decision?.min_image_side;
+  const maxSide = config.decision?.max_image_side;
+  const fits = (img: { bytes: number; width?: number; height?: number }): boolean => {
+    if (maxBytes !== undefined && img.bytes > maxBytes) return false;
+    if (minSide !== undefined) {
+      if (img.width === undefined || img.height === undefined) return false;
+      if (img.width < minSide || img.height < minSide) return false;
+    }
+    if (maxSide !== undefined) {
+      if (img.width === undefined || img.height === undefined) return false;
+      if (img.width > maxSide || img.height > maxSide) return false;
+    }
+    return true;
+  };
+  const fitsReloaded = (img: LoadedDecisionImage): boolean => {
+    if (maxBytes !== undefined && img.bytes > maxBytes) return false;
+    if (minSide !== undefined && img.width !== undefined && img.height !== undefined) {
+      if (img.width < minSide || img.height < minSide) return false;
+    }
+    if (maxSide !== undefined && img.width !== undefined && img.height !== undefined) {
+      if (img.width > maxSide || img.height > maxSide) return false;
+    }
+    return true;
+  };
   const out: DecisionImage[] = [];
   for (const image of request.list) {
     if (out.length >= maxImages) break;
-    if (image.bytes <= maxBytes) {
+    if (fits(image)) {
       out.push(image);
       continue;
     }
-    const reloaded = request.reload ? await request.reload(image, maxBytes) : undefined;
-    if (reloaded && reloaded.bytes <= maxBytes) out.push({ ...image, ...reloaded });
+    const reloaded = request.reload
+      ? await request.reload(image, {
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(minSide !== undefined ? { minSide } : {}),
+          ...(maxSide !== undefined ? { maxSide } : {}),
+        })
+      : undefined;
+    if (reloaded && fitsReloaded(reloaded)) out.push({ ...image, ...reloaded });
   }
   return out;
 }

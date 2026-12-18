@@ -581,18 +581,25 @@ export class DecisionEngine {
     return images;
   }
 
-  /** Re-condition an image under a member's smaller byte cap (memoized per image and cap). */
+  /** Re-condition an image under a member's byte or pixel-dimension limits (memoized per image and limits). */
   private reloader(settings: PointSettings) {
     const loader = this.options.loadImage;
     const cache = new Map<string, Promise<LoadedDecisionImage | undefined>>();
-    return (image: DecisionImage, maxBytes: number): Promise<LoadedDecisionImage | undefined> => {
+    return (
+      image: DecisionImage,
+      memberLimits: { maxBytes?: number; minSide?: number; maxSide?: number },
+    ): Promise<LoadedDecisionImage | undefined> => {
       if (!loader) return Promise.resolve(undefined);
-      const key = `${image.ref.id}|${maxBytes}`;
+      const maxBytes = memberLimits.maxBytes ?? settings.vision!.maxImageBytes;
+      const key = `${image.ref.id}|${maxBytes}|${memberLimits.minSide ?? ""}|${memberLimits.maxSide ?? ""}`;
       let pending = cache.get(key);
       if (!pending) {
-        pending = loader(image.ref, { maxPixels: settings.vision!.imageMaxPixels, maxBytes }).catch(
-          () => undefined,
-        );
+        pending = loader(image.ref, {
+          maxPixels: settings.vision!.imageMaxPixels,
+          maxBytes,
+          ...(memberLimits.minSide !== undefined ? { minSide: memberLimits.minSide } : {}),
+          ...(memberLimits.maxSide !== undefined ? { maxSide: memberLimits.maxSide } : {}),
+        }).catch(() => undefined);
         cache.set(key, pending);
       }
       return pending;

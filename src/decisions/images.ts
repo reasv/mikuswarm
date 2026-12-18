@@ -6,6 +6,7 @@
  */
 
 import { readFile } from "node:fs/promises";
+import sharp from "sharp";
 import type { AttachmentMeta, CanonicalChatEvent } from "../types.js";
 import { conditionImageBufferForInference } from "../media/image.js";
 import { senderName } from "./transcript.js";
@@ -29,13 +30,19 @@ export interface DecisionImageRef {
 export interface DecisionImageLimits {
   maxPixels: number;
   maxBytes: number;
+  /** Minimum pixel dimension on each side (width and height); smaller sides are letterbox-padded. */
+  minSide?: number;
+  /** Maximum pixel dimension on each side (width and height); larger images are downscaled inside. */
+  maxSide?: number;
 }
 
-/** A conditioned image: JPEG bytes as base64. */
+/** A conditioned image: JPEG bytes as base64 (plus encoded pixel dimensions when known). */
 export interface LoadedDecisionImage {
   mimeType: "image/jpeg";
   base64: string;
   bytes: number;
+  width?: number;
+  height?: number;
 }
 
 /** Loads and conditions one subject image; undefined when it cannot be loaded within the limits. */
@@ -119,11 +126,14 @@ export function imageRefsOf(event: CanonicalChatEvent): DecisionImageRef[] {
 
 /**
  * The engine's image loader over the inference conditioning path: read the
- * downloaded file, downscale to `maxPixels`, re-encode JPEG under `maxBytes`.
- * Undefined when the image has no local file, cannot be decoded, or does not
- * fit `maxBytes` even after the conditioning's last resort.
+ * downloaded file, downscale to `maxPixels`, apply optional per-member
+ * `maxSide` (downscale inside) and `minSide` (centered letterbox pad so thin
+ * or small images meet provider dimension floors without stretching), and
+ * re-encode JPEG under `maxBytes`. Undefined when the image has no local file,
+ * cannot be decoded, or does not fit `maxBytes`.
  */
 export function createDecisionImageLoader(options: { mozjpeg?: boolean } = {}): DecisionImageLoader {
+  const mozjpeg = options.mozjpeg ?? true;
   return async (ref, limits) => {
     if (!ref.localPath) return undefined;
     try {
@@ -133,10 +143,59 @@ export function createDecisionImageLoader(options: { mozjpeg?: boolean } = {}): 
         maxTotalPixelsHard: limits.maxPixels,
         minShortestSide: 0,
         maxBytes: limits.maxBytes,
-        mozjpeg: options.mozjpeg ?? true,
+        mozjpeg,
       });
       if (conditioned.sizeBytes > limits.maxBytes) return undefined;
-      return { mimeType: "image/jpeg", base64: conditioned.buffer.toString("base64"), bytes: conditioned.sizeBytes };
+      let buf = conditioned.buffer;
+      const meta = await sharp(buf).metadata();
+      let width = meta.width ?? 0;
+      let height = meta.height ?? 0;
+      if (width <= 0 || height <= 0) return undefined;
+
+      const needsDownscale = limits.maxSide !== undefined && (width > limits.maxSide || height > limits.maxSide);
+      const needsPad = limits.minSide !== undefined && (width < limits.minSide || height < limits.minSide);
+      if (needsDownscale || needsPad) {
+        let pipeline = sharp(buf);
+        if (needsDownscale) {
+          pipeline = pipeline.resize({
+            width: limits.maxSide,
+            height: limits.maxSide,
+            fit: "inside",
+            withoutEnlargement: true,
+          });
+          const scaled = await pipeline.toBuffer({ resolveWithObject: true });
+          buf = scaled.data;
+          width = scaled.info.width;
+          height = scaled.info.height;
+          pipeline = sharp(buf);
+        }
+        if (limits.minSide !== undefined && (width < limits.minSide || height < limits.minSide)) {
+          const padW = Math.max(0, limits.minSide - width);
+          const padH = Math.max(0, limits.minSide - height);
+          const left = Math.floor(padW / 2);
+          const right = padW - left;
+          const top = Math.floor(padH / 2);
+          const bottom = padH - top;
+          const padded = await pipeline
+            .extend({ top, bottom, left, right, background: { r: 0, g: 0, b: 0 } })
+            .toBuffer({ resolveWithObject: true });
+          buf = padded.data;
+          width = padded.info.width;
+          height = padded.info.height;
+        }
+        let encoded: Buffer | undefined;
+        for (const quality of [82, 72, 62, 52, 42, 35]) {
+          const candidate = await sharp(buf).jpeg({ quality, mozjpeg }).toBuffer();
+          if (candidate.byteLength <= limits.maxBytes) {
+            encoded = candidate;
+            break;
+          }
+        }
+        if (!encoded) return undefined;
+        buf = encoded;
+      }
+
+      return { mimeType: "image/jpeg", base64: buf.toString("base64"), bytes: buf.byteLength, width, height };
     } catch {
       return undefined;
     }

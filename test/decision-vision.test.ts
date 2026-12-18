@@ -453,3 +453,102 @@ test("createDecisionImageLoader: downscales and re-encodes JPEG under the limits
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("createDecisionImageLoader: enforces per-member minSide (letterbox pad) and maxSide (downscale)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "decision-img-bounds-"));
+  try {
+    const load = createDecisionImageLoader({ mozjpeg: false });
+    // Thin wide image (800x120): minSide=280 pads height to 280 without stretching width
+    const thinPath = join(dir, "thin.png");
+    await writeFile(
+      thinPath,
+      await sharp({ create: { width: 800, height: 120, channels: 3, background: { r: 20, g: 40, b: 220 } } })
+        .png()
+        .toBuffer(),
+    );
+    const padded = await load(ref("t", { localPath: thinPath }), { maxPixels: 1_000_000, maxBytes: 200_000, minSide: 280 });
+    assert.ok(padded);
+    assert.equal(padded.width, 800);
+    assert.equal(padded.height, 280);
+    const paddedMeta = await sharp(Buffer.from(padded.base64, "base64")).metadata();
+    assert.deepEqual([paddedMeta.width, paddedMeta.height], [800, 280]);
+
+    // Small square (100x100): minSide=280 pads both sides to 280x280
+    const tinyPath = join(dir, "tiny.png");
+    await writeFile(
+      tinyPath,
+      await sharp({ create: { width: 100, height: 100, channels: 3, background: { r: 220, g: 20, b: 20 } } })
+        .png()
+        .toBuffer(),
+    );
+    const tinyOut = await load(ref("s", { localPath: tinyPath }), { maxPixels: 1_000_000, maxBytes: 200_000, minSide: 280 });
+    assert.ok(tinyOut);
+    assert.deepEqual([tinyOut.width, tinyOut.height], [280, 280]);
+
+    // Large wide image (1600x200) with BOTH maxSide=800 and minSide=280: downscales to 800x100, then pads to 800x280
+    const widePath = join(dir, "wide.png");
+    await writeFile(
+      widePath,
+      await sharp({ create: { width: 1600, height: 200, channels: 3, background: { r: 30, g: 180, b: 50 } } })
+        .png()
+        .toBuffer(),
+    );
+    const bothOut = await load(ref("w", { localPath: widePath }), {
+      maxPixels: 1_000_000,
+      maxBytes: 200_000,
+      maxSide: 800,
+      minSide: 280,
+    });
+    assert.ok(bothOut);
+    assert.deepEqual([bothOut.width, bothOut.height], [800, 280]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("engine: per-member min_image_side / max_image_side triggers reload only when dimensions fall outside bounds", async () => {
+  const callsLog: Array<{ id: string; minSide?: number; maxSide?: number }> = [];
+  const customLoader: DecisionImageLoader = async (r, limits) => {
+    callsLog.push({ id: r.id, minSide: limits.minSide, maxSide: limits.maxSide });
+    if (!r.localPath) return undefined;
+    // Initial load returns 800x120; reload with minSide=280 returns 800x280; reload with maxSide=500 returns 500x75
+    let w = 800;
+    let h = 120;
+    if (limits.maxSide !== undefined && w > limits.maxSide) {
+      h = Math.round((h * limits.maxSide) / w);
+      w = limits.maxSide;
+    }
+    if (limits.minSide !== undefined) {
+      w = Math.max(w, limits.minSide);
+      h = Math.max(h, limits.minSide);
+    }
+    return { mimeType: "image/jpeg", base64: Buffer.from(`${r.id}:${w}x${h}`).toString("base64"), bytes: 1024, width: w, height: h };
+  };
+  const { fn, calls } = fakeFetch(() => json(200, belongs(0.9)));
+  const config = baseConfig(visionDecisions(), {
+    vision: decider({
+      id: "vendor/vision-minmax",
+      input_modalities: ["text", "image"],
+      decision: { min_image_side: 280, max_image_side: 600 },
+    }),
+  });
+  const { engine } = makeEngine(config, fn, { loadImage: customLoader });
+  const out = await engine.evaluate(lateAdditionPoint, lateInput([ref("a")]), ctx);
+  assert.equal(out.visionServed, true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(callsLog, [
+    { id: "a", minSide: undefined, maxSide: undefined },
+    { id: "a", minSide: 280, maxSide: 600 },
+  ]);
+});
+
+test("validateDecisionsConfig: rejects min_image_side > max_image_side", () => {
+  const config = baseConfig(visionDecisions(), {
+    vision: decider({
+      id: "vendor/vision-bad",
+      input_modalities: ["text", "image"],
+      decision: { min_image_side: 500, max_image_side: 300 },
+    }),
+  });
+  assert.throws(() => validateDecisionsConfig(config), /min_image_side.*must not exceed.*max_image_side/);
+});

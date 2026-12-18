@@ -464,6 +464,15 @@ export function validateDecisionsConfig(config: AppConfig, opts: DecisionValidat
     if (model.decision && !decision) {
       throw new Error(`models.${key}: a [models.${key}.decision] block requires api = "system-one"`);
     }
+    if (
+      model.decision?.min_image_side !== undefined &&
+      model.decision?.max_image_side !== undefined &&
+      model.decision.min_image_side > model.decision.max_image_side
+    ) {
+      throw new Error(
+        `models.${key}.decision: min_image_side (${model.decision.min_image_side}) must not exceed max_image_side (${model.decision.max_image_side})`,
+      );
+    }
     for (const member of model.fallback ?? []) {
       const memberIsDecision = decisionKeys.has(member);
       const memberIsImageOnly = imageOnlyKeys.has(member);
