@@ -1153,8 +1153,12 @@ enabled = false
 # model = "<hf-org>/<late-interaction-model>"   # the index belongs to this model
 # family = []                     # other model ids sharing its space
 query_max_tokens = 64
+query = "text"                    # "text" (trigger + reply text) | "request" | "conversation" (speaker-prefixed)
+query_max_chars = 1200            # character clip for "request" / "conversation" queries
+fallback_only = false             # when true and rerank is enabled, run late only if rerank fails
 exhaustive_blocks = 0             # newest N blocks scanned exhaustively; "all"; 0 = re-rank only
 top_n = 20
+judged_top_n = 8                  # late-scored passages passed to the judge when no cross-encoder runs
 timeout_ms = 300                  # query encode + MaxSim; past it the stage is skipped
 resident = true                   # keep the window's scan codes in memory
 quantization = "turboquant"       # "turboquant" (native kernel) | "none" (exact fp32)

@@ -26,7 +26,7 @@ import type { LexicalHit } from "../../storage/database.js";
 import type { MemoryRetrievalStore } from "../../storage/memory-retrieval-store.js";
 import { estimateTokens } from "../../context/tokens.js";
 import { agentDateStamp } from "../../time/index.js";
-import { JUDGED_AFTER_HYBRID, JUDGED_AFTER_LATE, type ResolvedRetrievalConfig } from "../config.js";
+import { JUDGED_AFTER_HYBRID, type ResolvedRetrievalConfig } from "../config.js";
 import { cleanBlockText, escapeAngleBrackets, formatCitation, indentContinuation, makeExcerpt, queryTerms } from "../excerpt.js";
 import type { FilterBlock, MemoryFilterService } from "../filters/service.js";
 import type { LateStage, LateOutcome } from "../late/stage.js";
@@ -556,8 +556,12 @@ export class MemoryRetrievalPipeline {
     // ── 3. Late interaction ───────────────────────────────────────────────
     let lateRan = false;
     let lateQueryModel: string | null = null;
-    if (this.deps.late && cfg.late.enabled) {
-      const lateQuery = [requestText, replyText].filter(Boolean).join("\n") || windowText;
+    const runLate = async (): Promise<void> => {
+      if (!this.deps.late || !cfg.late.enabled || aborted() || cut()) return;
+      const lateQuery =
+        cfg.late.query === "text"
+          ? [requestText, replyText].filter(Boolean).join("\n") || windowText
+          : rerankQuery(input, cfg.late.query, cfg.late.queryMaxChars);
       const out: LateOutcome = await this.deps.late.score({
         agent,
         queryText: lateQuery,
@@ -596,6 +600,10 @@ export class MemoryRetrievalPipeline {
         for (const c of pool) if (c.late === null && !noVectors.has(c.chunk.contentHash)) itemStage.set(c.chunk.contentHash, "cut_late");
         pool = [...kept, ...missing];
       }
+    };
+    const lateAsFallback = cfg.late.fallbackOnly && Boolean(this.deps.rerank) && cfg.rerank.enabled;
+    if (!lateAsFallback) {
+      await runLate();
     }
 
     // ── 4. Cross-encoder ──────────────────────────────────────────────────
@@ -648,13 +656,18 @@ export class MemoryRetrievalPipeline {
         report.stages.rerank = { status: cut() ? "cut_short" : aborted ? "aborted" : "unavailable", provider: null, ms: this.now() - t0 };
       }
     }
-    // Without a cross-encoder: the late top 8 (missing-vector blocks bypass), or the hybrid top 12.
+    // ── 4b. Late interaction fallback (when fallback_only and rerank failed) ──
+    if (!rerankRan && lateAsFallback) {
+      await runLate();
+    }
+    // Without a cross-encoder: the late top `judged_top_n` (missing-vector blocks bypass), or the hybrid top 12.
     if (!rerankRan) {
       if (lateRan) {
         const scored = pool.filter((c) => c.late !== null);
         const missing = pool.filter((c) => c.late === null).sort((a, b) => b.score - a.score);
-        const head = scored.slice(0, JUDGED_AFTER_LATE);
-        pool = [...head, ...missing].slice(0, Math.max(JUDGED_AFTER_HYBRID, head.length));
+        const head = scored.slice(0, cfg.late.judgedTopN);
+        for (const c of scored.slice(cfg.late.judgedTopN)) itemStage.set(c.chunk.contentHash, "cut_late");
+        pool = [...head, ...missing].slice(0, Math.max(JUDGED_AFTER_HYBRID, cfg.late.judgedTopN));
       } else {
         pool = [...pool].sort((a, b) => b.score - a.score).slice(0, JUDGED_AFTER_HYBRID);
       }

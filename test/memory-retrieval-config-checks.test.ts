@@ -97,3 +97,35 @@ test("rerank providers: max_documents resolves onto the provider", () => {
   } as any);
   assert.equal(r.rerank.providers.cpu!.maxDocuments, 20);
 });
+
+test("late interaction: fallback_only, query, and judged_top_n resolve with defaults and update judgedPerBuildMax", () => {
+  const def = resolveRetrievalConfig({
+    enabled: true,
+    late: { enabled: true, model: "org/m", chain: ["cpu"], providers: { cpu: { kind: "local", model: "org/m" } } },
+  } as any);
+  assert.equal(def.late.fallbackOnly, false);
+  assert.equal(def.late.query, "text");
+  assert.equal(def.late.queryMaxChars, 1200);
+  assert.equal(def.late.judgedTopN, 8);
+
+  const custom = resolveRetrievalConfig({
+    enabled: true,
+    auto: { max_judged: 20, person_recent: 0 },
+    late: {
+      enabled: true,
+      model: "org/m",
+      fallback_only: true,
+      query: "request",
+      query_max_chars: 800,
+      top_n: 20,
+      judged_top_n: 16,
+      chain: ["cpu"],
+      providers: { cpu: { kind: "local", model: "org/m" } },
+    },
+  } as any);
+  assert.equal(custom.late.fallbackOnly, true);
+  assert.equal(custom.late.query, "request");
+  assert.equal(custom.late.queryMaxChars, 800);
+  assert.equal(custom.late.judgedTopN, 16);
+  assert.equal(judgedPerBuildMax(custom), 16);
+});

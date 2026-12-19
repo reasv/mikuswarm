@@ -138,9 +138,17 @@ export interface ResolvedRetrievalConfig {
     /** Every model id sharing the index's space (the index model and its family). */
     family: string[];
     queryMaxTokens: number;
+    /** Query format: "text" (default), or speaker-prefixed "request" / "conversation". */
+    query: "text" | "request" | "conversation";
+    /** Character clip for "request" / "conversation" queries. */
+    queryMaxChars: number;
+    /** When true and rerank is enabled, run late interaction only if rerank fails. */
+    fallbackOnly: boolean;
     /** Newest indexed blocks outside the recency layer scored exhaustively; Infinity = all. */
     exhaustiveBlocks: number;
     topN: number;
+    /** Late-scored candidates passed to the judge when no cross-encoder runs. */
+    judgedTopN: number;
     timeoutMs: number;
     resident: boolean;
     quantization: "turboquant" | "none";
@@ -384,8 +392,12 @@ function resolveLate(raw: RetrievalConfig["late"]): ResolvedRetrievalConfig["lat
     model,
     family,
     queryMaxTokens: raw?.query_max_tokens ?? 64,
+    query: raw?.query ?? "text",
+    queryMaxChars: raw?.query_max_chars ?? 1200,
+    fallbackOnly: raw?.fallback_only ?? false,
     exhaustiveBlocks: exhaustive === "all" ? Number.POSITIVE_INFINITY : exhaustive,
     topN: raw?.top_n ?? 20,
+    judgedTopN: raw?.judged_top_n ?? JUDGED_AFTER_LATE,
     timeoutMs: raw?.timeout_ms ?? 300,
     resident: raw?.resident ?? true,
     quantization: raw?.quantization ?? "turboquant",
@@ -512,16 +524,20 @@ export const JUDGED_AFTER_LATE = 8;
 export const JUDGED_AFTER_HYBRID = 12;
 export function judgedPassageCap(resolved: ResolvedRetrievalConfig): number {
   if (resolved.rerank.enabled) return resolved.rerank.topN;
-  if (resolved.late.enabled) return Math.min(resolved.late.topN, JUDGED_AFTER_LATE);
+  if (resolved.late.enabled) return Math.min(resolved.late.topN, resolved.late.judgedTopN);
   return JUDGED_AFTER_HYBRID;
 }
 /**
  * The most memory-point requests one build can send: the re-rank survivors
- * (the cross-encoder's `top_n`, or 12 when it is off or fails at runtime) plus
- * the person-cued candidates, capped by `auto.max_judged`.
+ * (the cross-encoder's `top_n`, or late `judged_top_n` / 12 when it is off or
+ * fails at runtime) plus the person-cued candidates, capped by `auto.max_judged`.
  */
 export function judgedPerBuildMax(resolved: ResolvedRetrievalConfig): number {
-  const ranked = Math.max(resolved.rerank.enabled ? resolved.rerank.topN : 0, JUDGED_AFTER_HYBRID);
+  const ranked = Math.max(
+    resolved.rerank.enabled ? resolved.rerank.topN : 0,
+    resolved.late.enabled ? Math.min(resolved.late.topN, resolved.late.judgedTopN) : 0,
+    JUDGED_AFTER_HYBRID,
+  );
   const person = resolved.auto.personRecent > 0 ? resolved.auto.personRecentMax : 0;
   return Math.min(resolved.auto.maxJudged, ranked + person);
 }

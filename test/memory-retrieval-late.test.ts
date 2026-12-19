@@ -526,3 +526,114 @@ test("config: document encoders serve exactly the index model; family models onl
   assert.throws(late({ chain: ["cpu"], query_chain: ["dir"], providers: { cpu: { kind: "local", model: "late-toy" }, dir: { kind: "local", model_dir: "/models/x" } } }), /set `model`/);
   assert.throws(late({ chain: ["cpu"], query_chain: ["x"], providers: { cpu: { kind: "local", model: "late-toy" }, x: { kind: "local", model: "other" } } }), /not the index model/);
 });
+
+test("pipeline: late.fallback_only skips late when rerank succeeds and runs it with late.query + judged_top_n when rerank fails", async () => {
+  const exact = await ExactMaxSimScorer.create({ threads: 1 });
+  try {
+    await withFixture(FILES, async ({ store, search }) => {
+      const worker = await indexAll(store);
+      const makeCfg = () =>
+        resolveRetrievalConfig({
+          enabled: true,
+          auto: { candidate_min_score: 0, max_judged: 20 },
+          late: {
+            enabled: true,
+            model: "late-toy",
+            fallback_only: true,
+            query: "request",
+            top_n: 20,
+            judged_top_n: 2,
+            exhaustive_blocks: 0,
+            chain: ["cpu"],
+            providers: { cpu: { kind: "local", model: "late-toy" } },
+            calibration: { "late-toy": 0.5 },
+          },
+          rerank: { enabled: true, top_n: 2, chain: ["ce"], providers: { ce: { kind: "local", model: "toy-ce", min_score: 0.5 } } },
+        } as any);
+
+      // 1) Cross-encoder succeeds: late must NOT run and cross-encoder sees the full recall pool.
+      const seenLateQueries: string[] = [];
+      const baseEnc = fakeEncoder();
+      const trackingEnc: LateEncoder = {
+        ...baseEnc,
+        async encodeQuery(text, maxTokens, signal) {
+          seenLateQueries.push(text);
+          return baseEnc.encodeQuery(text, maxTokens, signal);
+        },
+      };
+      const cfg = makeCfg();
+      const late = new LateStage({
+        config: cfg.late,
+        store,
+        queryChain: new ProviderChain("late_queries", [{ provider: trackingEnc, enabled: true, timeoutMs: 1000 }]),
+        exact,
+        scan: exact,
+        recencyPaths: async () => new Set(),
+        indexVersion: () => worker.version,
+      });
+      const okCe: RerankProvider = {
+        name: "ce",
+        kind: "local",
+        async score(_q, docs) {
+          return docs.map((d) => (d.includes("pancake") ? 0.9 : 0.1));
+        },
+        async close() {},
+      };
+      const okPipe = new MemoryRetrievalPipeline({
+        search,
+        store,
+        config: cfg,
+        late,
+        rerank: new ProviderChain("rerank", [{ provider: okCe, enabled: true, timeoutMs: 1000 }]),
+      });
+      const okPlan = await okPipe.plan({
+        agentName: null,
+        timelineKey: "matrix:a:!r",
+        attribution: {},
+        proactive: false,
+        now: parseZonedWallClock("2026-05-01 10:00", TZ)!,
+        request: { from: "alice", text: "pancake recipe" },
+        conversation: [],
+        participants: [],
+      });
+      assert.equal(seenLateQueries.length, 0, "late must not run when rerank succeeds");
+      assert.equal(okPlan.report.stages.late, undefined);
+      assert.equal(okPlan.report.stages.rerank?.status, "ok");
+
+      // 2) Cross-encoder fails: late runs as fallback with speaker-prefixed request query and respects judged_top_n.
+      const failCe: RerankProvider = {
+        name: "ce",
+        kind: "local",
+        async score() {
+          throw new Error("upstream down");
+        },
+        async close() {},
+      };
+      const failPipe = new MemoryRetrievalPipeline({
+        search,
+        store,
+        config: cfg,
+        late,
+        rerank: new ProviderChain("rerank", [{ provider: failCe, enabled: true, timeoutMs: 1000 }]),
+      });
+      const failPlan = await failPipe.plan({
+        agentName: null,
+        timelineKey: "matrix:a:!r",
+        attribution: {},
+        proactive: false,
+        now: parseZonedWallClock("2026-05-01 10:00", TZ)!,
+        request: { from: "alice", text: "pancake recipe" },
+        conversation: [],
+        participants: [],
+      });
+      assert.equal(seenLateQueries.length, 1, "late ran as fallback after rerank failed");
+      assert.equal(seenLateQueries[0], "alice: pancake recipe", "late.query = 'request' includes speaker prefix");
+      assert.equal(failPlan.report.stages.rerank?.status, "unavailable");
+      assert.equal(failPlan.report.stages.late?.status, "ok");
+      assert.ok(failPlan.block!.includes("pancake"));
+      await late.close();
+    });
+  } finally {
+    await exact.close();
+  }
+});

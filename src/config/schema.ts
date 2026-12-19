@@ -380,11 +380,24 @@ const RetrievalLateSchema = StrictObject({
   family: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
   // The late query (trigger + reply target) is capped at this many tokens. Default 64.
   query_max_tokens: Type.Optional(Type.Integer({ minimum: 4, maximum: 1024 })),
+  // Late query format: "text" (default: raw trigger + reply text, or conversation
+  // window when proactive), "request" (speaker-prefixed trigger + reply target),
+  // or "conversation" (request plus the last three messages).
+  query: Type.Optional(Type.Union([Type.Literal("text"), Type.Literal("request"), Type.Literal("conversation")])),
+  // Character clip applied when `query` is "request" or "conversation". Default 1200.
+  query_max_chars: Type.Optional(Type.Integer({ minimum: 50, maximum: 20_000 })),
+  // When true and [retrieval.rerank] is enabled, skip late interaction ahead of
+  // the cross-encoder and run it only if the cross-encoder fails / does not run.
+  // Default false.
+  fallback_only: Type.Optional(Type.Boolean()),
   // The newest N indexed blocks outside the recency layer are scored exhaustively
   // on every query; "all" for the whole corpus; 0 (default) = re-rank only.
   exhaustive_blocks: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Literal("all")])),
   // Candidates passed on to the cross-encoder. Default 20.
   top_n: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
+  // Late-scored candidates passed to the memory judge when no cross-encoder runs.
+  // Default 8.
+  judged_top_n: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
   // Query encode + MaxSim deadline; past it the stage is skipped. Default 300.
   timeout_ms: Type.Optional(Type.Integer({ minimum: 10, maximum: 120_000 })),
   // Keep the exhaustive window's scan codes in memory. Default true.
