@@ -22,8 +22,10 @@ import {
   extractFirstImageFromZip,
   computeHiresSeed,
   roundToMultiple32,
+  stripNegativeTags,
   substituteComfyWorkflow,
   workflowAcceptsImages,
+  compileMossLayoutPrompt,
   prepareImageGenRegistry,
 } from "../src/tools/image-gen/index.js";
 import {
@@ -1328,5 +1330,290 @@ describe("IMAGE-GEN-V2: Local booru tag index, image_tags tool & structured Anim
     const pool = new ComfyFairQueuePool();
     assert.equal(pool.get("http://ComfyUI:8188/"), pool.get("http://comfyui:8188"));
     assert.notEqual(pool.get("http://comfyui:8188"), pool.get("http://comfyui:8189"));
+  });
+});
+
+describe("IMAGE-GEN-V2: MOSS layout compiler, optional image pruning, and workflow switches", () => {
+  it("compiles normalized 0..1000 top-left boxes to abs_centralized yxyx JSON and validates bounds", () => {
+    const ok = compileMossLayoutPrompt(
+      "A sleek poster on cream paper",
+      {
+        meta: ["poster", "anime"],
+        canvas: "single",
+        items: [
+          { label: "text", caption: "Top title", text: "HELLO\nWORLD", bbox: [100, 0, 900, 250] },
+          { label: "character", caption: "Hero portrait", bbox: [250, 250, 750, 750], palette: ["indigo", "cream"] },
+        ],
+      },
+      1024,
+      1024,
+    );
+    assert.equal(ok.ok, true);
+    if (!ok.ok) return;
+    const parsed = JSON.parse(ok.prompt) as {
+      summary: { meta?: string[]; canvas?: string; caption: string };
+      items: Array<{ label: string; caption: string; text?: string; palette?: string[]; bbox: number[] }>;
+      bbox_coord_space: string;
+      bbox_format: string;
+    };
+    assert.equal(parsed.bbox_coord_space, "abs_centralized");
+    assert.equal(parsed.bbox_format, "yxyx");
+    assert.deepEqual(parsed.summary, {
+      meta: ["poster", "anime"],
+      canvas: "single",
+      caption: "A sleek poster on cream paper",
+    });
+    assert.deepEqual(parsed.items[0]?.bbox, [-512, -410, -256, 410]);
+    assert.equal(parsed.items[0]?.text, "HELLO\nWORLD");
+    assert.deepEqual(parsed.items[1]?.bbox, [-256, -256, 256, 256]);
+    assert.deepEqual(parsed.items[1]?.palette, ["indigo", "cream"]);
+
+    // Non-square aspect ratio (832x1216)
+    const rect = compileMossLayoutPrompt(
+      "Portrait",
+      { items: [{ label: "object", caption: "Full frame", bbox: [0, 0, 1000, 1000] }] },
+      832,
+      1216,
+    );
+    assert.equal(rect.ok, true);
+    if (rect.ok) {
+      const p = JSON.parse(rect.prompt) as { items: Array<{ bbox: number[] }> };
+      assert.deepEqual(p.items[0]?.bbox, [-608, -416, 608, 416]);
+    }
+
+    // Rejects missing text on label='text' and inverted boxes
+    const missingText = compileMossLayoutPrompt(
+      "Poster",
+      { items: [{ label: "text", caption: "Title", bbox: [0, 0, 500, 200] }] },
+      1024,
+      1024,
+    );
+    assert.equal(missingText.ok, false);
+
+    const badBox = compileMossLayoutPrompt(
+      "Poster",
+      { items: [{ label: "object", caption: "Broken", bbox: [600, 100, 400, 500] }] },
+      1024,
+      1024,
+    );
+    assert.equal(badBox.ok, false);
+  });
+
+  it("prunes unused optional {{image_N}} loaders, single-image scalers, and autogrow edges", () => {
+    const editTemplate = {
+      "10": { class_type: "LoadImage", inputs: { image: "{{image_0}}" } },
+      "11": { class_type: "LoadImage", inputs: { image: "{{image_1}}" } },
+      "12": { class_type: "LoadImage", inputs: { image: "{{image_2}}" } },
+      "20": { class_type: "ImageScaleToTotalPixels", inputs: { image: ["10", 0], megapixels: 1.0 } },
+      "21": { class_type: "ImageScaleToTotalPixels", inputs: { image: ["11", 0], megapixels: 1.0 } },
+      "22": { class_type: "ImageScaleToTotalPixels", inputs: { image: ["12", 0], megapixels: 1.0 } },
+      "30": {
+        class_type: "TextEncodeMOSSImageEdit",
+        inputs: {
+          prompt: "{{prompt}}",
+          "images.image_0": ["20", 0],
+          "images.image_1": ["21", 0],
+          "images.image_2": ["22", 0],
+        },
+      },
+      "40": {
+        class_type: "LoraLoaderModelOnly",
+        inputs: { lora_name: "adapter.safetensors", strength_model: "{{switch_nsfw_strength}}" },
+      },
+    };
+
+    const oneImg = substituteComfyWorkflow(editTemplate, {
+      prompt: "Change jacket to crimson",
+      negativePrompt: "",
+      width: 1024,
+      height: 1024,
+      seed: 7,
+      images: ["ref0.png"],
+      switchStrengths: { nsfw: 0 },
+    });
+    assert.ok(oneImg["10"]);
+    assert.ok(oneImg["20"]);
+    assert.equal(oneImg["11"], undefined);
+    assert.equal(oneImg["21"], undefined);
+    assert.equal(oneImg["12"], undefined);
+    assert.equal(oneImg["22"], undefined);
+    const encInputs = (oneImg["30"] as { inputs: Record<string, unknown> }).inputs;
+    assert.deepEqual(encInputs["images.image_0"], ["20", 0]);
+    assert.equal(encInputs["images.image_1"], undefined);
+    assert.equal(encInputs["images.image_2"], undefined);
+    assert.equal((oneImg["40"] as { inputs: { strength_model: number } }).inputs.strength_model, 0);
+
+    const twoImgs = substituteComfyWorkflow(editTemplate, {
+      prompt: "Combine two refs",
+      negativePrompt: "",
+      width: 1024,
+      height: 1024,
+      seed: 7,
+      images: ["ref0.png", "ref1.png"],
+      switchStrengths: { nsfw: 0.85 },
+    });
+    assert.ok(twoImgs["10"] && twoImgs["11"] && twoImgs["20"] && twoImgs["21"]);
+    assert.equal(twoImgs["12"], undefined);
+    assert.equal(twoImgs["22"], undefined);
+    const encInputs2 = (twoImgs["30"] as { inputs: Record<string, unknown> }).inputs;
+    assert.deepEqual(encInputs2["images.image_0"], ["20", 0]);
+    assert.deepEqual(encInputs2["images.image_1"], ["21", 0]);
+    assert.equal(encInputs2["images.image_2"], undefined);
+    assert.equal((twoImgs["40"] as { inputs: { strength_model: number } }).inputs.strength_model, 0.85);
+  });
+
+  it("strips negative tags cleanly and wires switches + requireImages + moss layout end-to-end", async () => {
+    assert.equal(
+      stripNegativeTags("nsfw, worst quality, bad anatomy, watermark", ["nsfw"]),
+      "worst quality, bad anatomy, watermark",
+    );
+
+    let capturedWorkflow: Record<string, unknown> = {};
+    const srv = await startServer((req, body, res) => {
+      const url = req.url ?? "";
+      if (url === "/upload/image") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ name: "uploaded_0.png" }));
+        return;
+      }
+      if (url === "/prompt") {
+        capturedWorkflow = (JSON.parse(body.toString("utf8")) as { prompt: Record<string, unknown> }).prompt;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ prompt_id: "pid-moss-1" }));
+        return;
+      }
+      if (url.startsWith("/history/")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            "pid-moss-1": {
+              status: { status_str: "success", completed: true },
+              outputs: { "9": { images: [{ filename: "out.png", type: "temp" }] } },
+            },
+          }),
+        );
+        return;
+      }
+      if (url.startsWith("/view")) {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(TINY_PNG);
+        return;
+      }
+      res.writeHead(200);
+      res.end("{}");
+    });
+
+    const ws = await fs.mkdtemp(path.join(os.tmpdir(), "mikuswarm-moss-test-"));
+    try {
+      const tool = createComfyUiImageTool(
+        {
+          workspaceRoot: ws,
+          fetchClient: makeStubFetchClient(),
+          downloadSizeLimit: 10 * 1024 * 1024,
+          inlineImageMaxBytes: 1024 * 1024,
+        },
+        {
+          toolName: "image_moss",
+          chains: {
+            default: makeChain({
+              logicalId: "moss_local",
+              id: "moss-image-sft",
+              provider: "comfyui",
+              api: "comfyui",
+              endpoint: srv.url,
+              api_key: "",
+            }),
+          },
+          defaultAlias: "default",
+          workflowTemplate: {
+            "1": { class_type: "CLIPTextEncode", inputs: { text: "{{prompt}}" } },
+            "2": { class_type: "CLIPTextEncode", inputs: { text: "{{negative_prompt}}" } },
+            "3": { class_type: "LoraLoaderModelOnly", inputs: { strength_model: "{{switch_nsfw_strength}}" } },
+            "4": { class_type: "EmptyFlux2LatentImage", inputs: { width: "{{width}}", height: "{{height}}" } },
+          },
+          promptPreset: "moss",
+          defaultWidth: 1024,
+          defaultHeight: 1024,
+          defaultNegativePrompt: "nsfw, worst quality, bad anatomy",
+          switches: {
+            nsfw: {
+              description: "Enable uncensored adapter LoRA.",
+              lora_strength: 0.8,
+              prompt_prefix: "trigger_tok",
+              strip_negative_tags: ["nsfw"],
+            },
+          },
+          pollIntervalMs: 50,
+        },
+      );
+
+      // Default (nsfw=false): strength=0, 'nsfw' kept in negative, layout compiled cleanly
+      const r1 = await tool.execute("tc-1", {
+        prompt: "A minimalist travel poster",
+        layout: {
+          items: [{ label: "text", caption: "Header", text: "KYOTO", bbox: [100, 50, 900, 200] }],
+        },
+        seed: 123,
+      });
+      assert.equal((r1.details as { error?: string }).error, undefined);
+      assert.equal((capturedWorkflow["3"] as { inputs: { strength_model: number } }).inputs.strength_model, 0);
+      assert.equal((capturedWorkflow["2"] as { inputs: { text: string } }).inputs.text, "nsfw, worst quality, bad anatomy");
+      const jsonPrompt1 = JSON.parse((capturedWorkflow["1"] as { inputs: { text: string } }).inputs.text) as {
+        summary: { caption: string };
+      };
+      assert.equal(jsonPrompt1.summary.caption, "A minimalist travel poster");
+
+      // Switch enabled (nsfw=true) with layout: prefix goes inside summary.caption (JSON stays valid!) & 'nsfw' stripped from negative
+      const r2 = await tool.execute("tc-2", {
+        prompt: "Editorial portrait",
+        nsfw: true,
+        layout: {
+          items: [{ label: "character", caption: "Center figure", bbox: [200, 100, 800, 900] }],
+        },
+        seed: 124,
+      });
+      assert.equal((r2.details as { error?: string }).error, undefined);
+      assert.equal((capturedWorkflow["3"] as { inputs: { strength_model: number } }).inputs.strength_model, 0.8);
+      assert.equal((capturedWorkflow["2"] as { inputs: { text: string } }).inputs.text, "worst quality, bad anatomy");
+      const jsonPrompt2 = JSON.parse((capturedWorkflow["1"] as { inputs: { text: string } }).inputs.text) as {
+        summary: { caption: string };
+      };
+      assert.equal(jsonPrompt2.summary.caption, "trigger_tok, Editorial portrait");
+
+      // requireImages=true rejects calls omitting images
+      const editTool = createComfyUiImageTool(
+        {
+          workspaceRoot: ws,
+          fetchClient: makeStubFetchClient(),
+          downloadSizeLimit: 10 * 1024 * 1024,
+          inlineImageMaxBytes: 1024 * 1024,
+        },
+        {
+          toolName: "image_moss_edit",
+          chains: {
+            default: makeChain({
+              logicalId: "moss_local",
+              id: "moss-image-sft",
+              provider: "comfyui",
+              api: "comfyui",
+              endpoint: srv.url,
+              api_key: "",
+            }),
+          },
+          defaultAlias: "default",
+          workflowTemplate: {
+            "10": { class_type: "LoadImage", inputs: { image: "{{image_0}}" } },
+            "20": { class_type: "CLIPTextEncode", inputs: { text: "{{prompt}}" } },
+          },
+          requireImages: true,
+          pollIntervalMs: 50,
+        },
+      );
+      const missingRes = await editTool.execute("tc-3", { prompt: "Edit this" });
+      assert.match((missingRes.details as { error?: string }).error ?? "", /requires 1–4 reference image/i);
+    } finally {
+      await srv.close();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
   });
 });

@@ -9,7 +9,12 @@ import {
 } from "../../agent/model-fallback.js";
 import { computeUsageCost } from "../../agent/usage.js";
 import { assembleAnimaPrompt, type AnimaRating } from "./anima-prompt.js";
+import type { ComfyUiSwitchConfig } from "../../config/index.js";
 import type { ComfyFairQueuePool } from "./comfy-queue.js";
+import {
+  compileMossLayoutPrompt,
+  type MossLayoutInput,
+} from "./moss-layout.js";
 import type { BooruTagIndex } from "./tag-index.js";
 import {
   DEFAULT_TIMEOUT_MS,
@@ -40,7 +45,29 @@ const DEFAULT_ASPECT_RATIOS: Record<string, [number, number]> = {
   "16:9": [1344, 768],
 };
 
-const PLACEHOLDER_RE = /\{\{(prompt|negative_prompt|width|height|seed|hires_width|hires_height|hires_seed|image_\d+)\}\}/g;
+const PLACEHOLDER_RE =
+  /\{\{(prompt|negative_prompt|width|height|seed|hires_width|hires_height|hires_seed|image_\d+|switch_[a-z][a-z0-9_]*_strength)\}\}/g;
+const IMAGE_PLACEHOLDER_RE = /\{\{image_(\d+)\}\}/g;
+const SWITCH_NAME_RE = /^[a-z][a-z0-9_]*$/;
+const RESERVED_COMFY_PARAM_NAMES = new Set([
+  "prompt",
+  "quality",
+  "quality_tags",
+  "rating",
+  "subject",
+  "characters",
+  "series",
+  "artists",
+  "tags",
+  "description",
+  "layout",
+  "negative_prompt",
+  "replace_negative",
+  "aspect_ratio",
+  "seed",
+  "images",
+  "filename",
+]);
 
 const MAX_COMFY_SEED = 2147483647;
 const COMFY_SEED_MOD = MAX_COMFY_SEED + 1;
@@ -75,9 +102,13 @@ export interface ComfyUiImageToolConfig {
   timeoutMs?: number;
   outputSubdir?: string;
   maxInputImages?: number;
-  promptPreset?: "anima";
+  /** When true on an image-accepting workflow, require at least 1 reference image in `images`. */
+  requireImages?: boolean;
+  promptPreset?: "anima" | "moss";
   stripScoreTags?: boolean;
   defaultQualityPrefix?: string;
+  /** Optional named boolean workflow switches (e.g. adapter LoRA toggles via `{{switch_<name>_strength}}`). */
+  switches?: Record<string, ComfyUiSwitchConfig>;
   tagIndex?: BooruTagIndex;
   /** Optional per-endpoint fair queue pool shared across sessions/agents (serializes local GPU fairly across users). */
   fairQueuePool?: ComfyFairQueuePool;
@@ -96,12 +127,14 @@ interface ComfyUiParams {
   artists?: string[];
   tags?: string[];
   description?: string;
+  layout?: MossLayoutInput;
   negative_prompt?: string;
   replace_negative?: boolean;
   aspect_ratio?: string;
   seed?: number;
   images?: string[];
   filename?: string;
+  [switchKey: string]: unknown;
 }
 
 interface ComfyHistoryOutputImage {
@@ -133,13 +166,56 @@ export function workflowAcceptsImages(template: Record<string, unknown>): boolea
   return /\{\{image_\d+\}\}/.test(JSON.stringify(template));
 }
 
+function isNodeLink(value: unknown): value is [string, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "string" &&
+    typeof value[1] === "number"
+  );
+}
+
+function nodeHasUnusedImagePlaceholder(node: unknown, imageCount: number): boolean {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return false;
+  const inputs = (node as { inputs?: unknown }).inputs;
+  if (!inputs || typeof inputs !== "object" || Array.isArray(inputs)) return false;
+  for (const val of Object.values(inputs as Record<string, unknown>)) {
+    if (typeof val !== "string") continue;
+    IMAGE_PLACEHOLDER_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = IMAGE_PLACEHOLDER_RE.exec(val)) !== null) {
+      const idx = Number.parseInt(m[1]!, 10);
+      if (idx >= imageCount) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strip comma-delimited tags matching `tagsToStrip` (case-insensitive) from a
+ * negative prompt string without altering other negative clauses.
+ */
+export function stripNegativeTags(negative: string, tagsToStrip: readonly string[]): string {
+  const drop = new Set(tagsToStrip.map((t) => t.trim().toLowerCase()).filter(Boolean));
+  if (drop.size === 0 || !negative.trim()) return negative.trim();
+  return negative
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !drop.has(part.toLowerCase()))
+    .join(", ");
+}
+
 /**
  * Deep-clone a ComfyUI API workflow JSON object and replace template tokens in
  * a SINGLE pass (so a user prompt containing `{{negative_prompt}}` or `{{seed}}`
  * is never double-substituted):
- *   - Exact-token numeric fields (`"{{width}}"`, `"{{height}}"`, `"{{seed}}"`)
- *     become JSON numbers.
+ *   - Exact-token numeric fields (`"{{width}}"`, `"{{height}}"`, `"{{seed}}"`,
+ *     `"{{switch_<name>_strength}}"`) become JSON numbers.
  *   - String fields containing placeholders interpolate in one regex sweep.
+ *   - When `vars.images` is non-empty and the template declares optional higher
+ *     slots (`{{image_k}}` with `k >= vars.images.length`), those unused loader
+ *     nodes, any downstream single-image transform nodes wired exclusively to
+ *     them (`inputs.image`), and input edges referencing them are pruned cleanly.
  */
 export function substituteComfyWorkflow(
   template: Record<string, unknown>,
@@ -153,6 +229,7 @@ export function substituteComfyWorkflow(
     hiresHeight?: number;
     hiresSeed?: number;
     images?: string[];
+    switchStrengths?: Record<string, number>;
   },
 ): Record<string, unknown> {
   const hiresWidth = vars.hiresWidth ?? roundToMultiple32(vars.width * 1.5);
@@ -176,8 +253,41 @@ export function substituteComfyWorkflow(
     "{{hires_height}}": String(hiresHeight),
     "{{hires_seed}}": String(hiresSeed),
   };
-  for (let i = 0; i < (vars.images?.length ?? 0); i++) {
+  for (const [swName, strength] of Object.entries(vars.switchStrengths ?? {})) {
+    const tok = `{{switch_${swName}_strength}}`;
+    numericTokens[tok] = strength;
+    stringTokens[tok] = String(strength);
+  }
+  const imageCount = vars.images?.length ?? 0;
+  for (let i = 0; i < imageCount; i++) {
     stringTokens[`{{image_${i}}}`] = vars.images![i]!;
+  }
+
+  // Prune optional unused {{image_k}} slots (k >= imageCount) when caller supplied >=1 images.
+  const prunedNodeIds = new Set<string>();
+  if (imageCount > 0) {
+    for (const [nodeId, node] of Object.entries(template)) {
+      if (nodeHasUnusedImagePlaceholder(node, imageCount)) {
+        prunedNodeIds.add(nodeId);
+      }
+    }
+    if (prunedNodeIds.size > 0) {
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const [nodeId, node] of Object.entries(template)) {
+          if (prunedNodeIds.has(nodeId)) continue;
+          if (!node || typeof node !== "object" || Array.isArray(node)) continue;
+          const inputs = (node as { inputs?: unknown }).inputs;
+          if (!inputs || typeof inputs !== "object" || Array.isArray(inputs)) continue;
+          const imgInput = (inputs as Record<string, unknown>).image;
+          if (isNodeLink(imgInput) && prunedNodeIds.has(imgInput[0])) {
+            prunedNodeIds.add(nodeId);
+            changed = true;
+          }
+        }
+      }
+    }
   }
 
   const walk = (node: unknown): unknown => {
@@ -198,7 +308,29 @@ export function substituteComfyWorkflow(
     return node;
   };
 
-  return walk(template) as Record<string, unknown>;
+  if (prunedNodeIds.size === 0) {
+    return walk(template) as Record<string, unknown>;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [nodeId, node] of Object.entries(template)) {
+    if (prunedNodeIds.has(nodeId)) continue;
+    const walked = walk(node);
+    if (walked && typeof walked === "object" && !Array.isArray(walked)) {
+      const wNode = walked as Record<string, unknown>;
+      if (wNode.inputs && typeof wNode.inputs === "object" && !Array.isArray(wNode.inputs)) {
+        const cleanedInputs: Record<string, unknown> = {};
+        for (const [inKey, inVal] of Object.entries(wNode.inputs as Record<string, unknown>)) {
+          if (isNodeLink(inVal) && prunedNodeIds.has(inVal[0])) continue;
+          cleanedInputs[inKey] = inVal;
+        }
+        out[nodeId] = { ...wNode, inputs: cleanedInputs };
+        continue;
+      }
+    }
+    out[nodeId] = walked;
+  }
+  return out;
 }
 
 export function createComfyUiImageTool(
@@ -249,7 +381,90 @@ export function createComfyUiImageTool(
       : fallbackAcceptsImages;
   const imageCapablePresets = presetNames.filter((name) => presetAcceptsImages.get(name));
   const maxInputImages = Math.max(1, Math.min(6, cfg.maxInputImages ?? 4));
+  const requireImages = supportsImages && cfg.requireImages === true;
   const isAnimaPreset = cfg.promptPreset === "anima";
+  const isMossPreset = cfg.promptPreset === "moss";
+  const switchEntries = Object.entries(cfg.switches ?? {});
+  for (const [swName] of switchEntries) {
+    if (!SWITCH_NAME_RE.test(swName) || RESERVED_COMFY_PARAM_NAMES.has(swName)) {
+      throw new Error(
+        `${cfg.toolName}: invalid switch name "${swName}" (must match ${SWITCH_NAME_RE} and not collide with built-in parameters).`,
+      );
+    }
+  }
+
+  const switchSchemaProps: Record<string, ReturnType<typeof Type.Optional>> = {};
+  for (const [swName, swCfg] of switchEntries) {
+    switchSchemaProps[swName] = Type.Optional(
+      Type.Boolean({
+        description: swCfg.description,
+      }),
+    );
+  }
+
+  const mossLayoutSchema = Type.Optional(
+    Type.Object(
+      {
+        meta: Type.Optional(
+          Type.Array(Type.String({ minLength: 1 }), {
+            maxItems: 8,
+            description: "Optional medium/genre tags such as ['poster', 'editorial'] or ['manga', '4-koma'].",
+          }),
+        ),
+        canvas: Type.Optional(
+          Type.Unsafe<"single" | "multi_panel" | "collage">({
+            type: "string",
+            enum: ["single", "multi_panel", "collage"],
+            description: "Optional layout archetype ('single', 'multi_panel', or 'collage').",
+          }),
+        ),
+        items: Type.Array(
+          Type.Object(
+            {
+              label: Type.Unsafe<"text" | "object" | "character">({
+                type: "string",
+                enum: ["text", "object", "character"],
+                description: "Element category: 'text' (requires exact 'text' field), 'object', or 'character'.",
+              }),
+              caption: Type.String({
+                minLength: 1,
+                description: "Visual appearance, typography, color, and style of this element.",
+              }),
+              text: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  description: "Exact visible text to render (required when label='text'; use '\\n' for line breaks).",
+                }),
+              ),
+              bbox: Type.Array(Type.Number({ minimum: 0, maximum: 1000 }), {
+                minItems: 4,
+                maxItems: 4,
+                description:
+                  "Normalized 0..1000 top-left bounding box [x_min, y_min, x_max, y_max] (compiled automatically to MOSS centered pixel coordinates).",
+              }),
+              palette: Type.Optional(
+                Type.Array(Type.String({ minLength: 1 }), {
+                  maxItems: 8,
+                  description: "Optional color palette hints for this element.",
+                }),
+              ),
+            },
+            { additionalProperties: false },
+          ),
+          {
+            minItems: 1,
+            maxItems: 24,
+            description: "Positioned text, object, or character elements in the composition.",
+          },
+        ),
+      },
+      {
+        additionalProperties: false,
+        description:
+          "Optional structured spatial layout for posters, comics, multi-panel scenes, or exact text placement. Compiles automatically into MOSS-Image JSON layout syntax using the chosen aspect_ratio.",
+      },
+    ),
+  );
 
   const parameters = Type.Object(
     {
@@ -316,12 +531,21 @@ export function createComfyUiImageTool(
               }),
             ),
           }
-        : {
-            prompt: Type.String({
-              minLength: 1,
-              description: "Positive prompt describing the image to generate.",
+        : isMossPreset
+          ? {
+              prompt: Type.String({
+                minLength: 1,
+                description:
+                  "Detailed natural-language image description (or global scene summary when combined with 'layout'). Quote exact visible text verbatim.",
+              }),
+              layout: mossLayoutSchema,
+            }
+          : {
+              prompt: Type.String({
+                minLength: 1,
+                description: "Positive prompt describing the image to generate.",
+              }),
             }),
-          }),
       negative_prompt: Type.Optional(
         Type.String({
           description:
@@ -351,6 +575,7 @@ export function createComfyUiImageTool(
             ),
           }
         : {}),
+      ...switchSchemaProps,
       seed: Type.Optional(
         Type.Integer({ minimum: 0, maximum: 2147483647, description: "Optional integer seed for reproducible variations." }),
       ),
@@ -359,12 +584,18 @@ export function createComfyUiImageTool(
       ),
       ...(supportsImages
         ? {
-            images: Type.Optional(
-              Type.Array(Type.String({ minLength: 1 }), {
-                maxItems: maxInputImages,
-                description: `Optional reference images (1–${maxInputImages} workspace paths or URLs) uploaded into the ComfyUI workflow.`,
-              }),
-            ),
+            images: requireImages
+              ? Type.Array(Type.String({ minLength: 1 }), {
+                  minItems: 1,
+                  maxItems: maxInputImages,
+                  description: `Required reference images (1–${maxInputImages} workspace paths or HTTP(S) URLs) uploaded into the ComfyUI workflow.`,
+                })
+              : Type.Optional(
+                  Type.Array(Type.String({ minLength: 1 }), {
+                    maxItems: maxInputImages,
+                    description: `Optional reference images (1–${maxInputImages} workspace paths or URLs) uploaded into the ComfyUI workflow.`,
+                  }),
+                ),
           }
         : {}),
     },
@@ -446,7 +677,57 @@ export function createComfyUiImageTool(
           activeAcceptsImages = presetAcceptsImages.get(selectedPresetName!) ?? false;
         }
 
+        const [width, height] =
+          params.aspect_ratio && Object.prototype.hasOwnProperty.call(aspectRatios, params.aspect_ratio)
+            ? aspectRatios[params.aspect_ratio]!
+            : [defaultWidth, defaultHeight];
+
+        // Resolve configured boolean switches (adapter LoRA toggles, prompt prefixes, negative tag strips).
+        const switchStrengths: Record<string, number> = {};
+        const activeSwitches: string[] = [];
+        const activePrefixes: string[] = [];
+        const negativeTagsToStrip: string[] = [];
+        for (const [swName, swCfg] of switchEntries) {
+          const rawVal = params[swName];
+          const enabled = typeof rawVal === "boolean" ? rawVal : swCfg.default === true;
+          switchStrengths[swName] = enabled ? (swCfg.lora_strength ?? 1.0) : 0;
+          if (enabled) {
+            activeSwitches.push(swName);
+            const pfx = swCfg.prompt_prefix?.trim();
+            if (pfx) activePrefixes.push(pfx);
+            if (swCfg.strip_negative_tags?.length) {
+              negativeTagsToStrip.push(...swCfg.strip_negative_tags);
+            }
+          }
+        }
+
+        const applyPrefixes = (text: string): string => {
+          let out = text;
+          for (const pfx of activePrefixes) {
+            if (!out.toLowerCase().startsWith(pfx.toLowerCase())) {
+              out = out ? `${pfx}, ${out}` : pfx;
+            }
+          }
+          return out;
+        };
+
+        let usedLayoutItems = 0;
+        if (isMossPreset && params.layout) {
+          const captionWithPrefix = applyPrefixes(prompt);
+          const compiled = compileMossLayoutPrompt(captionWithPrefix, params.layout, width, height);
+          if (!compiled.ok) return textError(`${cfg.toolName}: ${compiled.error}`);
+          prompt = compiled.prompt;
+          usedLayoutItems = compiled.itemCount;
+        } else if (activePrefixes.length > 0) {
+          prompt = applyPrefixes(prompt);
+        }
+
         let refs: LoadedReferenceImage[] = [];
+        if (requireImages && (!params.images || params.images.length === 0)) {
+          return textError(
+            `${cfg.toolName} requires 1–${maxInputImages} reference image(s) in 'images' (workspace paths or HTTP(S) URLs).`,
+          );
+        }
         if (params.images && params.images.length > 0) {
           if (!activeAcceptsImages) {
             const hint =
@@ -464,16 +745,16 @@ export function createComfyUiImageTool(
           }
         }
 
-        const [width, height] =
-          params.aspect_ratio && Object.prototype.hasOwnProperty.call(aspectRatios, params.aspect_ratio)
-            ? aspectRatios[params.aspect_ratio]!
-            : [defaultWidth, defaultHeight];
         const seed = params.seed ?? Math.floor(Math.random() * MAX_COMFY_SEED);
         const hiresWidth = roundToMultiple32(width * hiresScale);
         const hiresHeight = roundToMultiple32(height * hiresScale);
         const hiresSeed = computeHiresSeed(seed);
+        const effectiveDefaultNegative =
+          negativeTagsToStrip.length > 0
+            ? stripNegativeTags(cfg.defaultNegativePrompt ?? "", negativeTagsToStrip)
+            : cfg.defaultNegativePrompt;
         const negativePrompt = mergeNegative(
-          cfg.defaultNegativePrompt,
+          effectiveDefaultNegative,
           negativeExtra,
           params.replace_negative === true,
         );
@@ -515,6 +796,7 @@ export function createComfyUiImageTool(
                   hiresHeight,
                   hiresSeed,
                   refs,
+                  switchStrengths,
                   pollIntervalMs,
                   timeoutMs,
                   agentSignal,
@@ -602,7 +884,7 @@ export function createComfyUiImageTool(
           `## Local image generation (${cfg.toolName})`,
           "",
           `Saved to \`${saved.relPath}\` using \`${billed?.config.id ?? tierLabel}\`.`,
-          `- resolution: ${outWidth}x${outHeight}${hasSelectablePresets && selectedPresetName ? ` | quality: ${selectedPresetName}` : ""} | seed: ${seed}`,
+          `- resolution: ${outWidth}x${outHeight}${hasSelectablePresets && selectedPresetName ? ` | quality: ${selectedPresetName}` : ""}${usedLayoutItems > 0 ? ` | layout items: ${usedLayoutItems}` : ""}${activeSwitches.length > 0 ? ` | switches: ${activeSwitches.join(", ")}` : ""} | seed: ${seed}`,
           ...(isAnimaPreset ? [`- final prompt: \`${prompt}\``] : []),
           ...(resolvedAliases.length > 0 ? [`- auto-resolved tags: ${resolvedAliases.join("; ")}`] : []),
           ...promptWarnings.map((w) => `- tag note: ${w}`),
@@ -624,6 +906,8 @@ export function createComfyUiImageTool(
             width: outWidth,
             height: outHeight,
             ...(hasSelectablePresets && selectedPresetName ? { quality: selectedPresetName } : {}),
+            ...(usedLayoutItems > 0 ? { layoutItems: usedLayoutItems } : {}),
+            ...(activeSwitches.length > 0 ? { switches: activeSwitches } : {}),
             seed,
             mimeType: saved.mimeType,
             ...(isAnimaPreset
@@ -665,6 +949,7 @@ async function runComfyJob(input: {
   hiresHeight: number;
   hiresSeed: number;
   refs: LoadedReferenceImage[];
+  switchStrengths?: Record<string, number>;
   pollIntervalMs: number;
   timeoutMs: number;
   agentSignal?: AbortSignal;
@@ -713,6 +998,7 @@ async function runComfyJob(input: {
       hiresHeight: input.hiresHeight,
       hiresSeed: input.hiresSeed,
       images: uploadedNames,
+      switchStrengths: input.switchStrengths,
     });
 
     const clientId = randomUUID();

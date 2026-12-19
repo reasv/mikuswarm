@@ -11,6 +11,7 @@ export type {
   ProactiveChannelConfig,
   ImageGenToolConfig,
   ImageGenUserLimitRuleConfig,
+  ComfyUiSwitchConfig,
 } from "./schema.js";
 export {
   redactSecrets,

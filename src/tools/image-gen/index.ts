@@ -27,9 +27,18 @@ export {
   computeHiresSeed,
   createComfyUiImageTool,
   roundToMultiple32,
+  stripNegativeTags,
   substituteComfyWorkflow,
   workflowAcceptsImages,
 } from "./comfyui.js";
+export {
+  compileMossLayoutPrompt,
+  type MossLayoutCanvas,
+  type MossLayoutCompileResult,
+  type MossLayoutInput,
+  type MossLayoutItemInput,
+  type MossLayoutLabel,
+} from "./moss-layout.js";
 export { ComfyFairQueue, ComfyFairQueuePool } from "./comfy-queue.js";
 export { extractFirstImageFromZip } from "./zip.js";
 export {
@@ -490,9 +499,11 @@ export function buildSessionImageGenTools(input: {
           timeoutMs: tc.timeout_ms ?? globalCfg.timeout_ms,
           outputSubdir: tc.output_subdir ?? globalCfg.output_subdir,
           maxInputImages: tc.max_input_images,
+          requireImages: tc.require_images,
           promptPreset: tc.prompt_preset,
           stripScoreTags: tc.strip_score_tags,
           defaultQualityPrefix: tc.default_quality_prefix,
+          switches: tc.switches,
           tagIndex: input.registry.tagIndex,
           fairQueuePool: input.registry.comfyFairQueuePool,
         }),

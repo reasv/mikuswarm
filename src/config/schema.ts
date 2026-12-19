@@ -2324,6 +2324,16 @@ export type BrowserConfig = Static<typeof BrowserSchema>;
 // the tool appends `/v1beta/models/<id>:generateContent`), `id` (wire model),
 // `api_key`, `cost` (incl. the optional flat `per_image`), and any `fallback`
 // chain. `base_url`/`api_key`/`costs` are gone (moved onto the referenced models).
+const ComfyUiSwitchSchema = StrictObject({
+  description: Type.String({ minLength: 1 }),
+  lora_strength: Type.Optional(Type.Number({ minimum: -5.0, maximum: 5.0 })),
+  default: Type.Optional(Type.Boolean()),
+  prompt_prefix: Type.Optional(Type.String()),
+  strip_negative_tags: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+});
+
+export type ComfyUiSwitchConfig = Static<typeof ComfyUiSwitchSchema>;
+
 const ImageGenToolConfigSchema = StrictObject({
   enabled: Type.Optional(Type.Boolean()),
   kind: Type.Union([
@@ -2366,10 +2376,14 @@ const ImageGenToolConfigSchema = StrictObject({
     ),
   ),
   poll_interval_ms: Type.Optional(Type.Integer({ minimum: 200, maximum: 30000 })),
-  // Optional structured prompt preset for tag-based ComfyUI models (default off).
-  prompt_preset: Type.Optional(Type.Literal("anima")),
+  // Optional structured prompt preset for ComfyUI models (default off).
+  prompt_preset: Type.Optional(Type.Union([Type.Literal("anima"), Type.Literal("moss")])),
   strip_score_tags: Type.Optional(Type.Boolean()),
   default_quality_prefix: Type.Optional(Type.String()),
+  // When true on an image-accepting ComfyUI tool, require at least one reference image in `images`.
+  require_images: Type.Optional(Type.Boolean()),
+  // Optional named boolean workflow switches (e.g. toggling an adapter LoRA on/off via {{switch_<name>_strength}}).
+  switches: Type.Optional(Type.Record(Type.String({ minLength: 1 }), ComfyUiSwitchSchema)),
 });
 
 const ImageGenTagIndexSchema = StrictObject({
